@@ -832,6 +832,30 @@ const TOOLS = {
 
 /* ---------------- 对外接口 ---------------- */
 
+/**
+ * 节点工具面：AI 助手（对话）与 Agent 工作台（派工 worker）各自维护一份关闭清单。
+ *   floor = 任何配置都关不掉的权限边界；offDefault = 管理员未设置时的默认关闭项。
+ * 语义是黑名单：清单为空即不额外限制，仍受总开关、allow* 能力开关、scope 圈定、命令黑白名单约束。
+ */
+const NODE_TOOL_POLICY = {
+    chat: { label: 'AI 助手（对话）', floor: [], offDefault: [] },
+    worker: {
+        label: 'Agent 工作台（派工）',
+        floor: ['propose_ticket', 'agent_report'],
+        offDefault: ['generate_data', 'save_script', 'list_scripts', 'analyze_pcap', 'get_proxy_summary']
+    }
+};
+
+const nodeOf = user => (user === 'agent-worker' ? 'worker' : 'chat');
+
+/** 某节点被关掉的工具名集合（配置缺项回落默认，再并上权限底线） */
+function toolsOffFor(user, agentCfg = {}) {
+    const node = nodeOf(user);
+    const policy = NODE_TOOL_POLICY[node];
+    const configured = Array.isArray(agentCfg[`${node}ToolsOff`]) ? agentCfg[`${node}ToolsOff`] : policy.offDefault;
+    return new Set([...configured.filter(n => TOOLS[n]), ...policy.floor]);
+}
+
 /** OpenAI 兼容的 function calling schema */
 const toolSchemas = (allowedTools = null) => Object.values(TOOLS)
     .filter(t => !allowedTools || allowedTools.includes(t.name))
@@ -868,6 +892,10 @@ async function runTool(name, args = {}, ctx = {}) {
     if (ctx.agent && ctx.agent.enabled === false) {
         return { ok: false, error: 'Agent 总开关已关闭，无法调用任何工具' };
     }
+    // 节点工具面：清单内的工具不下发 schema，但模型可能凭记忆调用，运行时同样拦住
+    if (toolsOffFor(ctx.user, ctx.agent || {}).has(name)) {
+        return { ok: false, error: `工具「${tool.label}」已对${NODE_TOOL_POLICY[nodeOf(ctx.user)].label}关闭，请到「AI 配置 → Agent 能力」调整后重试` };
+    }
 
     // 目标圈定：用户在 AI 面板勾选了操作范围时，工具目标必须落在范围内
     if (tool.scopeKind) {
@@ -901,6 +929,10 @@ async function runTool(name, args = {}, ctx = {}) {
             audit.write({ type: '拦截', user: ctx.user || '-', result: 'blocked', detail: `用户拒绝了 AI Agent 执行「${tool.label}」` });
             return { ok: false, denied: true, error: '用户拒绝了本次执行（可在对话中说明原因或换一种方式）' };
         }
+        // 审批等待期间工单可能已被停止/巡检中止：批准后不再下发命令（P2）
+        if (ctx.signal && ctx.signal.aborted) {
+            return { ok: false, denied: true, error: '工单已中止，本次执行取消' };
+        }
     }
 
     try {
@@ -933,4 +965,4 @@ function checkScope(tool, args = {}, ctx = {}) {
     return null;
 }
 
-module.exports = { TOOLS, toolSchemas, toolCatalog, runTool };
+module.exports = { TOOLS, toolSchemas, toolCatalog, runTool, toolsOffFor, nodeOf, NODE_TOOL_POLICY };

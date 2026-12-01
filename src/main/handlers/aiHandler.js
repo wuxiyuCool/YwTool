@@ -237,6 +237,7 @@ function setup(ipcMain) {
         ok: true,
         catalog: ai.getAgentConfig(),
         tools: agentTools.toolCatalog(),
+        nodePolicy: agentTools.NODE_TOOL_POLICY,
         defaults: ai.AGENT_DEFAULTS
     }));
 
@@ -244,7 +245,8 @@ function setup(ipcMain) {
         const result = ai.saveAgentConfig(payload);
         if (!result.ok) return result;
         const agent = result.agent;
-        log(`更新 Agent 配置（总开关 ${agent.enabled ? '开' : '关'} · 本机命令 ${agent.allowLocalExec ? '开' : '关'} · SQL 查询 ${agent.allowSqlExecute ? '开' : '关'}）`);
+        const total = agentTools.toolCatalog().length;
+        log(`更新 Agent 配置（总开关 ${agent.enabled ? '开' : '关'} · 本机命令 ${agent.allowLocalExec ? '开' : '关'} · SQL 查询 ${agent.allowSqlExecute ? '开' : '关'} · 节点工具面 对话 ${total - agentTools.toolsOffFor('chat', agent).size}/${total} · 派工 ${total - agentTools.toolsOffFor('agent-worker', agent).size}/${total}）`);
         return { ok: true, agent };
     });
 
@@ -358,6 +360,12 @@ function setup(ipcMain) {
         return result;
     });
 
+    ipcMain.handle('ai:tickets:regenerate', async (e, { id } = {}) => {
+        const result = await agentRouter.regenerateReport(String(id || ''), operator());
+        if (result.ok) log(`重新提交 AI 工单报告 ${id}`);
+        return result;
+    });
+
     ipcMain.handle('ai:tickets:confirm', (e, { id } = {}) => {
         const result = agentRouter.confirmTicket(String(id || ''), operator());
         if (result.ok) log(`确认对话工单草稿 ${id}${result.recorded ? '（演练：仅记录）' : ' 派工'}`);
@@ -390,8 +398,8 @@ function setup(ipcMain) {
 
     ipcMain.handle('ai:attention:list', (e, { status } = {}) => ({ ok: true, attention: agentRouter.listAttention(status) }));
 
-    ipcMain.handle('ai:attention:answer', (e, { id, text, approved } = {}) => {
-        const result = agentRouter.answerAttention(String(id || ''), { text, approved }, operator());
+    ipcMain.handle('ai:attention:answer', async (e, { id, text, approved } = {}) => {
+        const result = await agentRouter.answerAttention(String(id || ''), { text, approved }, operator());
         if (result.ok) log(`答复 AI 待办 ${id}`);
         return result;
     });

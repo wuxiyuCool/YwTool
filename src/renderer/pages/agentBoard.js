@@ -40,7 +40,8 @@ const REPORT_STATUS = {
     progress: { label: '阶段进展', badge: 'gray' },
     blocked: { label: '受阻', badge: 'amber' },
     failed: { label: '失败', badge: 'red' },
-    dropped: { label: '放弃', badge: 'gray' }
+    dropped: { label: '放弃', badge: 'gray' },
+    stopped: { label: '人工停止', badge: 'gray' }
 };
 const WB_STATUS = {
     none: { label: '未回写', badge: 'gray' },
@@ -52,6 +53,7 @@ const WB_STATUS = {
 const ATT_KIND = {
     question: { label: '需要回答', badge: 'amber' },
     approval: { label: '高危执行审批', badge: 'red' },
+    budget: { label: '预算耗尽·批准续跑', badge: 'amber' },
     writeback_failed: { label: '回写失败', badge: 'red' }
 };
 const DISPOSITION = { accepted: '已验收', stopped: '人工停止', dropped: '已丢弃', recorded: '已记录（演练）' };
@@ -241,6 +243,7 @@ export function render() {
                     <div class="form-item"><label>执行档案（工单级覆盖）</label><select class="select" id="ab-c-profile"></select></div>
                 </div>
                 <div class="form-item"><label>操作范围圈定（不勾 = 不限制该类；勾选后冻结，越界工具调用会被代码拒绝）</label>
+                    <input class="input" id="ab-c-scope-q" placeholder="快捷搜索：名称 / IP / 类型，空格分隔多关键词（已勾选不受过滤影响）" style="margin-bottom:6px" autocomplete="off">
                     <div class="grid-2">
                         <div class="ab-scope-box" id="ab-c-hosts"></div>
                         <div class="ab-scope-box" id="ab-c-dbs"></div>
@@ -402,13 +405,19 @@ function paintAttention() {
         if (a.kind === 'approval') {
             actions = `
                 <button class="btn btn-primary btn-sm" data-write data-module="ai" data-att-approve="${esc(a.id)}">批准执行</button>
-                <button class="btn btn-danger btn-sm" data-write data-module="ai" data-att-reject="${esc(a.id)}">拒绝</button>`;
+                <button class="btn btn-danger btn-sm" data-write data-module="ai" data-att-reject="${esc(a.id)}">拒绝</button>
+                <span class="muted" style="font-size:11.5px;align-self:center">批准后立即继续执行；同单内同命令再次执行免审</span>`;
+        } else if (a.kind === 'budget') {
+            actions = `
+                <button class="btn btn-primary btn-sm" data-write data-module="ai" data-att-budget-approve="${esc(a.id)}">批准续跑（+10 轮）</button>
+                <button class="btn btn-danger btn-sm" data-write data-module="ai" data-att-budget-reject="${esc(a.id)}">拒绝</button>
+                <span class="muted" style="font-size:11.5px;align-self:center">保留完整上下文从断点继续，不重发任务书、不重复排查</span>`;
         } else if (a.kind === 'writeback_failed') {
             actions = `<button class="btn btn-primary btn-sm" data-write data-module="ai" data-att-wbretry="${esc(a.id)}">重试回写</button>`;
         } else {
             actions = `
                 <div class="ab-att-answer">
-                    <textarea class="textarea" rows="2" data-att-text="${esc(a.id)}" placeholder="输入回答，worker 将带着它继续执行"></textarea>
+                    <textarea class="textarea" rows="2" data-att-text="${esc(a.id)}" placeholder="输入回答，worker 将带着它继续执行（每次干预预算 +10 轮并修订任务书，已执行步骤不重复）"></textarea>
                     <button class="btn btn-primary btn-sm" data-write data-module="ai" data-att-answer="${esc(a.id)}">回答并恢复</button>
                 </div>`;
         }
@@ -589,13 +598,20 @@ function detailHtml(t) {
     const trigger = triggers.find(x => x.id === t.triggerId);
     const children = tickets.filter(x => x.followUpOf === t.id);
     const parentTitle = id => { const p = tickets.find(x => x.id === id); return p ? p.title : id; };
-    const reports = (t.reports || []).map(r => `
+    // 重新提交：在跑/排队/研判中不可点；人工停止的终态单也可重出（只追加报告，不复活工单）
+    const canRegen = (t.status === 'open' && !['working', 'working/queued', 'routing/brief'].includes(t.stage))
+        || (t.status === 'ended' && t.disposition === 'stopped');
+    const regenBtn = label => `<button class="btn btn-ghost btn-sm" style="float:right" data-write data-module="ai" data-tk-regen="${esc(t.id)}" title="按当前任务书与完整工具轨迹重新研判生成报告">${label}</button>`;
+    const reports = (t.reports || []).map((r, i, arr) => `
         <div class="ab-report">
             ${badge(REPORT_STATUS, r.status)} <span class="muted" style="font-size:11px">${esc(shortTime(r.at))}</span>
-            <div style="margin-top:4px">${esc(r.summary || '')}</div>
-            ${r.question ? `<div class="muted" style="font-size:12px;margin-top:2px">提问：${esc(r.question)}</div>` : ''}
-            ${r.evidence ? `<div class="muted" style="font-size:12px;margin-top:2px">证据：${esc(r.evidence)}</div>` : ''}
-        </div>`).join('') || '<div class="muted" style="font-size:12px">暂无报告</div>';
+            ${r.degraded ? '<span class="badge gray" title="报表模型不可用/输出不合法，确定性回落报告">降级</span>' : ''}
+            ${r.regenerated ? '<span class="badge blue">重新提交</span>' : ''}
+            ${i === arr.length - 1 && canRegen ? regenBtn('重新提交') : ''}
+            <div class="ab-report-text">${esc(r.summary || '')}</div>
+            ${r.question ? `<div class="muted ab-report-text" style="font-size:12px;margin-top:2px">提问：${esc(r.question)}</div>` : ''}
+            ${r.evidence ? `<div class="muted ab-report-text" style="font-size:12px;margin-top:2px">证据：${esc(r.evidence)}</div>` : ''}
+        </div>`).join('') || `<div class="muted" style="font-size:12px">暂无报告${canRegen ? regenBtn('生成报告') : ''}</div>`;
     const trace = (t.trace || []).length ? `
         <div class="table-wrap" style="max-height:220px;overflow:auto"><table class="table">
             <thead><tr><th style="width:50px">轮</th><th style="width:170px">工具</th><th>摘要</th><th style="width:110px">时间</th></tr></thead>
@@ -616,7 +632,7 @@ function detailHtml(t) {
     </div>
     ${sec('范围与预算（接单时冻结，扩权 = 新工单）', `
         <div class="ab-kv"><span>操作范围</span><div>${esc(scopeText(t.scope))}</div></div>
-        <div class="ab-kv"><span>预算</span><div>已用 ${t.roundsUsed || 0}/${(t.budget || {}).maxRounds || '-'} 轮 · 时限 ${(t.budget || {}).maxMinutes || '-'} 分钟</div></div>
+        <div class="ab-kv"><span>预算</span><div>已用 ${t.roundsUsed || 0}/${(t.budget || {}).maxRounds || '-'} 轮 · 时限 ${(t.budget || {}).maxMinutes || '-'} 分钟${t.interventions ? ` · 人工干预 ${t.interventions} 次（每次 +10 轮）` : ''}</div></div>
         <div class="ab-kv"><span>执行档案</span><div>${esc(profileNameOf(t))}${a ? ` · slot ${esc(a.slotId)} · 启动 ${fmtTs(a.startedAt)}${a.active ? '' : '（已结束）'}` : ' · 尚未派工'}</div></div>`)}
     ${wb.status !== 'none' ? sec('外部工单回写', `
         <div class="ab-kv"><span>状态</span><div>${badge(WB_STATUS, wb.status)}${wb.ticketNo ? ` 外部工单号 <strong class="mono">${esc(wb.ticketNo)}</strong>` : ''}${wb.ticketId ? ` · id ${esc(wb.ticketId)}` : ''} · 尝试 ${wb.attempts || 0} 次</div></div>
@@ -780,10 +796,11 @@ function openCreate() {
     rootEl.querySelector('#ab-c-profile').innerHTML = '<option value="">跟随执行档案默认</option>' +
         profiles.map(p => `<option value="${esc(p.id)}">${esc(p.name)}（${esc(p.model)}）</option>`).join('');
     const box = (items, kind) => items.length
-        ? items.map(x => `<label class="check-item"><input type="checkbox" data-scope="${kind}" value="${esc(x.id)}"><div><strong>${esc(x.name)}</strong><span class="muted" style="font-size:11px;display:block">${esc(x.ip || x.host || x.type || '')}</span></div></label>`).join('')
+        ? items.map(x => `<label class="check-item" data-search="${esc((x.name + ' ' + (x.ip || x.host || '') + ' ' + (x.type || '')).toLowerCase())}"><input type="checkbox" data-scope="${kind}" value="${esc(x.id)}"><div><strong>${esc(x.name)}</strong><span class="muted" style="font-size:11px;display:block">${esc(x.ip || x.host || x.type || '')}</span></div></label>`).join('')
         : '<div class="muted" style="font-size:12px">暂无可选项</div>';
     rootEl.querySelector('#ab-c-hosts').innerHTML = box(hosts, 'host');
     rootEl.querySelector('#ab-c-dbs').innerHTML = box(dbs, 'db');
+    rootEl.querySelector('#ab-c-scope-q').value = '';
     m.classList.add('open');
 }
 
@@ -966,19 +983,24 @@ export async function mount(root) {
     /* 动态按钮统一委托（具名持有，重复 mount 先退订，避免 #content 复用导致一次点击触发 N 次） */
     if (rootClickHandler) root.removeEventListener('click', rootClickHandler);
     rootClickHandler = e => {
-        const el = e.target.closest('[data-att-answer],[data-att-approve],[data-att-reject],[data-att-wbretry],[data-tk-view],[data-tk-accept],[data-tk-retry],[data-tk-stop],[data-tk-confirm],[data-tk-drop],[data-tk-followup],[data-tk-del],[data-tk-page],[data-trg-accept],[data-col-run],[data-col-edit],[data-col-del]');
+        const el = e.target.closest('[data-att-answer],[data-att-approve],[data-att-reject],[data-att-budget-approve],[data-att-budget-reject],[data-att-wbretry],[data-tk-view],[data-tk-accept],[data-tk-retry],[data-tk-stop],[data-tk-confirm],[data-tk-drop],[data-tk-followup],[data-tk-regen],[data-tk-del],[data-tk-page],[data-trg-accept],[data-col-run],[data-col-edit],[data-col-del]');
         if (!el) return;
         const d = el.dataset;
         if (d.attAnswer !== undefined) {
             const ta = root.querySelector(`[data-att-text="${d.attAnswer}"]`);
             const text = ta ? ta.value.trim() : '';
             if (!text) { toast('回答内容不能为空', 'warn'); return; }
-            answerAttention(d.attAnswer, { text }, '已答复，工单恢复执行');
+            answerAttention(d.attAnswer, { text }, '已答复：预算 +10 轮，修订任务书后恢复执行');
         } else if (d.attApprove !== undefined) {
             answerAttention(d.attApprove, { approved: true }, '已批准执行');
         } else if (d.attReject !== undefined) {
             if (!confirm('拒绝该高危执行？worker 将按拒绝继续处理。')) return;
             answerAttention(d.attReject, { approved: false }, '已拒绝执行');
+        } else if (d.attBudgetApprove !== undefined) {
+            answerAttention(d.attBudgetApprove, { approved: true }, '已批准续跑：+10 轮，保留上下文从断点继续');
+        } else if (d.attBudgetReject !== undefined) {
+            if (!confirm('拒绝续跑？工单将保持受阻，可稍后人工重试或续派。')) return;
+            answerAttention(d.attBudgetReject, { approved: false }, '已拒绝续跑');
         } else if (d.attWbretry !== undefined) {
             answerAttention(d.attWbretry, { text: '重试回写' }, '已触发回写重试');
         } else if (d.tkView !== undefined) {
@@ -995,6 +1017,21 @@ export async function mount(root) {
             ticketOp('drop', d.tkDrop);
         } else if (d.tkFollowup !== undefined) {
             openFollowUp(d.tkFollowup);
+        } else if (d.tkRegen !== undefined) {
+            (async () => {
+                if (!guardWrite('重新提交 Agent 工单报告', 'ai')) return;
+                const tk = tickets.find(x => x.id === d.tkRegen);
+                const ended = tk && tk.status === 'ended';
+                if (!confirm(ended
+                    ? '按当前任务书与完整工具轨迹重新研判生成报告？工单已结束，只追加报告，不重新执行工具、不改变结束状态。'
+                    : '按当前任务书与完整工具轨迹重新研判生成报告？新报告将接管工单状态（不重新执行工具）。')) return;
+                try {
+                    const res = await api.ai.tickets.regenerate(d.tkRegen);
+                    if (!res || !res.ok) { toast((res && res.message) || '重新提交失败', 'warn'); return; }
+                    toast(`报告已重新提交：${(REPORT_STATUS[(res.report || {}).status] || {}).label || (res.report || {}).status || ''}`, 'success');
+                    refresh();
+                } catch (err) { toast('重新提交失败：' + err.message, 'danger'); }
+            })();
         } else if (d.tkDel !== undefined) {
             (async () => {
                 if (!guardWrite('删除工单账本记录', 'ai')) return;
@@ -1033,6 +1070,12 @@ export async function mount(root) {
     $('#ab-refresh').addEventListener('click', () => refresh());
     $('#ab-create').addEventListener('click', openCreate);
     $('#ab-c-submit').addEventListener('click', submitCreate);
+    $('#ab-c-scope-q').addEventListener('input', () => {
+        const tokens = $('#ab-c-scope-q').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        root.querySelectorAll('#ab-c-hosts .check-item,#ab-c-dbs .check-item').forEach(el => {
+            el.style.display = tokens.every(t => (el.dataset.search || '').includes(t)) ? '' : 'none';
+        });
+    });
     $('#ab-f-submit').addEventListener('click', submitFollowUp);
     $('#ab-col-new').addEventListener('click', () => openCollector(null));
     $('#ab-cl-mode').addEventListener('change', paintCollectorMode);

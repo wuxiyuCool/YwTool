@@ -184,6 +184,10 @@ export function render() {
                         <label>执行档案（work 节点默认）</label>
                         <select class="select" id="ag-workerprofile"></select>
                     </div>
+                    <div class="form-item">
+                        <label>报表档案（report 节点，空=复用研判档案）</label>
+                        <select class="select" id="ag-reportprofile"></select>
+                    </div>
                 </div>
                 <div class="form-row" style="margin-bottom:2px">
                     <div class="form-item">
@@ -193,6 +197,10 @@ export function render() {
                     <div class="form-item">
                         <label>执行提示词角色（work 节点，替换基础助手人设）</label>
                         <select class="select" id="ag-workerrole"></select>
+                    </div>
+                    <div class="form-item">
+                        <label>报表提示词角色（report 节点，空=内置报表提示词）</label>
+                        <select class="select" id="ag-reportrole"></select>
                     </div>
                 </div>
                 <div class="form-row" style="margin-bottom:2px">
@@ -229,11 +237,11 @@ export function render() {
                 </div>
             </div>
             <div>
-                <div class="muted" style="font-size:12px;margin-bottom:8px">工具清单（受控开关随左侧组合实时变化）</div>
+                <div class="muted" style="font-size:12px;margin-bottom:8px">工具清单 · 勾选 = 该节点可见并可调用（左侧全局能力开关关闭时两个节点同时不可用）</div>
                 <div class="table-wrap">
                     <table class="table">
-                        <thead><tr><th>工具</th><th>风险</th><th>状态</th></tr></thead>
-                        <tbody id="ag-tool-body"><tr><td colspan="3"><div class="empty">加载中...</div></td></tr></tbody>
+                        <thead><tr><th>工具</th><th>风险</th><th style="width:86px">AI 助手</th><th style="width:96px">工作台派工</th></tr></thead>
+                        <tbody id="ag-tool-body"><tr><td colspan="4"><div class="empty">加载中...</div></td></tr></tbody>
                     </table>
                 </div>
             </div>
@@ -285,6 +293,7 @@ export async function mount(root) {
 
     let agentCfg = null;
     let tools = [];
+    let nodePolicy = {};
     let hasKey = false;
     let protocol = 'openai';
     let profiles = [];
@@ -423,13 +432,14 @@ export async function mount(root) {
         $('#ag-slots').value = agentCfg.workerSlots ?? 2;
         $('#ag-tkrounds').value = agentCfg.ticketMaxRounds ?? 20;
         $('#ag-tkminutes').value = agentCfg.ticketMaxMinutes ?? 30;
-        const profileOpts = sel => {
-            const cur = agentCfg[sel === '#ag-routerprofile' ? 'routerProfileId' : 'workerProfileId'] || '';
-            $(sel).innerHTML = `<option value="">跟随全局默认档案</option>` +
+        const profileOpts = (sel, key, emptyLabel) => {
+            const cur = agentCfg[key] || '';
+            $(sel).innerHTML = `<option value="">${emptyLabel}</option>` +
                 profiles.map(p => `<option value="${esc(p.id)}" ${p.id === cur ? 'selected' : ''}>${esc(p.name)}（${esc(p.model)}）</option>`).join('');
         };
-        profileOpts('#ag-routerprofile');
-        profileOpts('#ag-workerprofile');
+        profileOpts('#ag-routerprofile', 'routerProfileId', '跟随全局默认档案');
+        profileOpts('#ag-workerprofile', 'workerProfileId', '跟随全局默认档案');
+        profileOpts('#ag-reportprofile', 'reportProfileId', '复用研判档案');
         const roleOpts = (sel, key) => {
             const cur = agentCfg[key] || '';
             $(sel).innerHTML = `<option value="">不注入（用内置提示词）</option>` +
@@ -437,6 +447,7 @@ export async function mount(root) {
         };
         roleOpts('#ag-routerrole', 'routerRoleId');
         roleOpts('#ag-workerrole', 'workerRoleId');
+        roleOpts('#ag-reportrole', 'reportRoleId');
         AGENT_TOGGLES.forEach(t => {
             const el = $(`#ag-${t.key}`);
             if (el) el.checked = !!agentCfg[t.key];
@@ -444,27 +455,48 @@ export async function mount(root) {
         paintTools();
     }
 
+    /** 某节点当前生效的关闭清单：配置缺项时回落后端默认，再并上不可关的权限底线 */
+    function offFor(node) {
+        const policy = nodePolicy[node] || {};
+        const configured = Array.isArray(agentCfg[`${node}ToolsOff`]) ? agentCfg[`${node}ToolsOff`] : (policy.offDefault || []);
+        return new Set([...configured, ...(policy.floor || [])]);
+    }
+
+    /** 该节点实际可用的工具数：全局能力开关 + 节点勾选共同决定 */
+    const openCount = node => tools.filter(t => (!t.gate || agentCfg[t.gate]) && !offFor(node).has(t.name)).length;
+
     function paintTools() {
         const body = $('#ag-tool-body');
+        paintAgStatus();
         if (!tools.length) {
-            body.innerHTML = '<tr><td colspan="3"><div class="empty">暂无工具</div></td></tr>';
+            body.innerHTML = '<tr><td colspan="4"><div class="empty">暂无工具</div></td></tr>';
             return;
         }
         const globalOn = !!agentCfg.enabled;
-        body.innerHTML = tools.map(t => {
-            const enabled = !t.gate || !!agentCfg[t.gate];
-            return `<tr>
+        const cell = (t, node) => {
+            const floor = (nodePolicy[node]?.floor || []).includes(t.name);
+            // 权限边界（如派工节点的建单/阶段播报由平台接管）：不给复选框，避免界面与后端判定不一致
+            if (floor) return '<span class="badge gray" title="权限边界：该节点固定禁用，无法开放">不可开</span>';
+            if (t.gate && !agentCfg[t.gate]) return `<span class="badge gray" title="先开启左侧「${esc(t.gate)}」能力">能力未开</span>`;
+            return `<input type="checkbox" data-node="${node}" data-tool="${esc(t.name)}" ${offFor(node).has(t.name) ? '' : 'checked'}${globalOn ? '' : ' title="Agent 总开关关闭中，保存后仍不生效"'}>`;
+        };
+        body.innerHTML = tools.map(t => `<tr>
                 <td>
                     <strong>${esc(t.label)}</strong>
                     <span class="mono muted" style="font-size:11px"> · ${esc(t.name)}</span>
                     <div class="muted" style="font-size:11.5px;line-height:1.55">${esc(t.desc)}${t.gate ? ` · 受控于 ${esc(t.gate)}` : ' · 常开'}</div>
                 </td>
                 <td><span class="badge ${RISK_BADGE[t.risk] || 'gray'}">${esc(t.risk)}</span></td>
-                <td>${enabled
-                    ? (globalOn ? '<span class="badge green">可用</span>' : '<span class="badge gray">待总开关</span>')
-                    : '<span class="badge gray">未开启</span>'}</td>
-            </tr>`;
-        }).join('');
+                <td>${cell(t, 'chat')}</td>
+                <td>${cell(t, 'worker')}</td>
+            </tr>`).join('');
+    }
+
+    function paintAgStatus() {
+        const highRisk = AGENT_TOGGLES.some(t => t.danger && agentCfg[t.key]);
+        agStatusEl.textContent = agentCfg.enabled
+            ? `Agent 已启用 · 工具面 AI 助手 ${openCount('chat')}/${tools.length} · 工作台派工 ${openCount('worker')}/${tools.length}${highRisk ? ' · 含高危能力' : ''}`
+            : 'Agent 总开关为关闭状态，AI 工作台不提供 Agent 开关';
     }
 
     function collectAgentPayload() {
@@ -481,13 +513,24 @@ export async function mount(root) {
             routerMode: $('#ag-routermode').value,
             routerProfileId: $('#ag-routerprofile').value,
             workerProfileId: $('#ag-workerprofile').value,
+            reportProfileId: $('#ag-reportprofile').value,
             routerRoleId: $('#ag-routerrole').value,
             workerRoleId: $('#ag-workerrole').value,
+            reportRoleId: $('#ag-reportrole').value,
             workerSlots: num('#ag-slots', 2),
             ticketMaxRounds: num('#ag-tkrounds', 20),
             ticketMaxMinutes: num('#ag-tkminutes', 30)
         };
         AGENT_TOGGLES.forEach(t => { payload[t.key] = $(`#ag-${t.key}`).checked; });
+        // 节点工具面（黑名单）：未勾选的即该节点的关闭清单；权限边界行没有复选框，不参与回传
+        ['chat', 'worker'].forEach(node => {
+            payload[`${node}ToolsOff`] = tools
+                .filter(t => {
+                    const el = $(`#ag-tool-body input[data-node="${node}"][data-tool="${t.name}"]`);
+                    return el && !el.checked;
+                })
+                .map(t => t.name);
+        });
         return payload;
     }
 
@@ -527,12 +570,8 @@ export async function mount(root) {
             if (!res || !res.ok) { agStatusEl.textContent = 'Agent 配置读取失败'; return; }
             agentCfg = res.catalog || {};
             tools = res.tools || [];
+            nodePolicy = res.nodePolicy || {};
             paintAgent();
-            const highRisk = (tools.some(t => t.gate === 'allowLocalExec' && agentCfg.allowLocalExec) ||
-                tools.some(t => t.gate === 'allowSqlExecute' && agentCfg.allowSqlExecute));
-            agStatusEl.textContent = agentCfg.enabled
-                ? `Agent 已启用 · 开放 ${tools.filter(t => !t.gate || agentCfg[t.gate]).length}/${tools.length} 个工具${highRisk ? ' · 含高危能力' : ''}`
-                : 'Agent 总开关为关闭状态，AI 工作台不提供 Agent 开关';
         } catch (err) {
             agStatusEl.textContent = 'Agent 配置读取失败：' + err.message;
         }
@@ -657,6 +696,18 @@ export async function mount(root) {
         });
     });
 
+    // 节点工具面勾选：本地即时反映到状态栏（保存后才落到主进程）
+    $('#ag-tool-body').addEventListener('change', e => {
+        const el = e.target.closest('input[data-node][data-tool]');
+        if (!el || !agentCfg) return;
+        const node = el.dataset.node;
+        const floor = (nodePolicy[node]?.floor || []);
+        const next = [...offFor(node)].filter(n => !floor.includes(n) && n !== el.dataset.tool);
+        if (!el.checked) next.push(el.dataset.tool);
+        agentCfg[`${node}ToolsOff`] = next;
+        paintAgStatus();
+    });
+
     $('#ag-save').addEventListener('click', async () => {
         if (!guardAdmin('保存 Agent 配置')) return;
         const btn = $('#ag-save');
@@ -667,9 +718,6 @@ export async function mount(root) {
                 agentCfg = res.agent;
                 paintAgent();
                 toast('Agent 配置已保存', 'success');
-                agStatusEl.textContent = agentCfg.enabled
-                    ? `Agent 已启用 · 开放 ${tools.filter(t => !t.gate || agentCfg[t.gate]).length}/${tools.length} 个工具`
-                    : 'Agent 总开关为关闭状态';
             } else {
                 toast((res && res.message) || '保存失败', 'danger');
             }
