@@ -2380,6 +2380,56 @@ body.ai-resizing .ai-panel { transition: none; }
     word-break: break-all;
 }
 
+/* Markdown 正文（标题 / 列表 / 表格 / 引用 / 分割线） */
+.ai-msg-bubble > *:first-child { margin-top: 0; }
+.ai-msg-bubble > *:last-child { margin-bottom: 0; }
+.ai-msg-bubble p { margin: 6px 0; }
+.ai-msg-bubble h1,
+.ai-msg-bubble h2,
+.ai-msg-bubble h3,
+.ai-msg-bubble h4,
+.ai-msg-bubble h5,
+.ai-msg-bubble h6 { margin: 10px 0 6px; font-weight: 600; line-height: 1.4; }
+.ai-msg-bubble h1 { font-size: 16px; }
+.ai-msg-bubble h2 { font-size: 15px; }
+.ai-msg-bubble h3 { font-size: 14px; }
+.ai-msg-bubble h4,
+.ai-msg-bubble h5,
+.ai-msg-bubble h6 { font-size: 13px; }
+.ai-msg-bubble ul,
+.ai-msg-bubble ol { margin: 6px 0; padding-left: 20px; }
+.ai-msg-bubble li { margin: 2px 0; }
+.ai-msg-bubble li > ul,
+.ai-msg-bubble li > ol { margin: 2px 0; }
+.ai-msg-bubble blockquote {
+    margin: 6px 0;
+    padding: 4px 10px;
+    border-left: 3px solid var(--border);
+    border-radius: 0 6px 6px 0;
+    background: rgba(127, 127, 127, 0.06);
+    color: var(--text-2, #4a4f5a);
+}
+.ai-msg-bubble hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
+.ai-msg-bubble a { color: var(--primary); text-decoration: underline; }
+.ai-msg-bubble del { opacity: 0.7; }
+.ai-table-wrap { margin: 8px 0; overflow-x: auto; }
+.ai-msg-bubble table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.ai-msg-bubble th,
+.ai-msg-bubble td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; vertical-align: top; }
+.ai-msg-bubble thead th { background: #f3f6fb; font-weight: 600; white-space: nowrap; }
+
+/* 用户气泡（深色底）下的反色适配 */
+.ai-msg.user .ai-msg-bubble a { color: #fff; }
+.ai-msg.user .ai-msg-bubble blockquote {
+    border-left-color: rgba(255, 255, 255, 0.5);
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff;
+}
+.ai-msg.user .ai-msg-bubble hr { border-top-color: rgba(255, 255, 255, 0.35); }
+.ai-msg.user .ai-msg-bubble th,
+.ai-msg.user .ai-msg-bubble td { border-color: rgba(255, 255, 255, 0.35); }
+.ai-msg.user .ai-msg-bubble thead th { background: rgba(255, 255, 255, 0.18); }
+
 .ai-quick {
     display: flex;
     flex-wrap: wrap;

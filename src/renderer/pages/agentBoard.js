@@ -617,11 +617,24 @@ function detailHtml(t) {
             <thead><tr><th style="width:50px">轮</th><th style="width:170px">工具</th><th>摘要</th><th style="width:110px">时间</th></tr></thead>
             <tbody>${t.trace.map(s => `<tr><td>${s.round}</td><td class="mono" style="font-size:11.5px">${esc(s.name)}</td><td style="font-size:12px">${esc(s.summary)}</td><td class="muted" style="font-size:11px">${esc(shortTime(s.at))}</td></tr>`).join('')}</tbody>
         </table></div>` : '<div class="muted" style="font-size:12px">暂无工具轨迹</div>';
-    const dialog = (t.dialog || []).map(m => `
+    const dialog = (t.dialog || []).map(m => {
+        if (m.role === 'tool') {
+            return `
+        <div class="ab-dialog assistant">
+            <span class="badge gray">工具输出</span>
+            <pre>${esc(String(m.content || '').slice(0, 12000))}${String(m.content || '').length > 12000 ? '\n…（界面仅显示前 12000 字符）' : ''}</pre>
+        </div>`;
+        }
+        const calls = (m.role === 'assistant' && Array.isArray(m.tool_calls)) ? m.tool_calls : [];
+        const callText = calls.map(c => `调用 ${((c.function || {}).name) || '?'}：${String((c.function || {}).arguments || '').slice(0, 1500)}`).join('\n');
+        const body = [String(m.content || '').slice(0, 12000), callText].filter(Boolean).join('\n\n');
+        if (!body) return '';
+        return `
         <div class="ab-dialog ${m.role === 'user' ? 'user' : 'assistant'}">
             <span class="badge ${m.role === 'user' ? 'blue' : 'green'}">${m.role === 'user' ? '输入 / 人工' : 'worker'}</span>
-            <pre>${esc(String(m.content || '').slice(0, 4000))}</pre>
-        </div>`).join('');
+            <pre>${esc(body)}</pre>
+        </div>`;
+    }).join('');
     const wb = t.writeback || { status: 'none' };
     const a = t.assignment;
     return `
@@ -666,7 +679,15 @@ async function paintDetail(id) {
         }
         const t = res.ticket;
         rootEl.querySelector('#ab-detail-title').textContent = t.title;
-        rootEl.querySelector('#ab-detail-body').innerHTML = detailHtml(t);
+        const bodyEl = rootEl.querySelector('#ab-detail-body');
+        // 事件驱动的整页重绘会重置滚动条：已展开内容时保持原位，贴着底部跟执行的用户保持贴底
+        const hadContent = !!bodyEl.querySelector('.ab-detail-meta');
+        const prevTop = bodyEl.scrollTop;
+        const atBottom = hadContent && bodyEl.scrollHeight - prevTop - bodyEl.clientHeight < 60;
+        const innerTops = hadContent ? [...bodyEl.querySelectorAll('.ab-dialog-list, .table-wrap')].map(el => el.scrollTop) : [];
+        bodyEl.innerHTML = detailHtml(t);
+        bodyEl.scrollTop = hadContent ? (atBottom ? bodyEl.scrollHeight : prevTop) : 0;
+        if (innerTops.length) [...bodyEl.querySelectorAll('.ab-dialog-list, .table-wrap')].forEach((el, i) => { el.scrollTop = innerTops[i] || 0; });
         rootEl.querySelector('#ab-detail-footer').innerHTML =
             `<span class="muted" style="font-size:12px;margin-right:auto">${esc(t.id)}</span>` + ticketActions(t);
     } catch (err) {

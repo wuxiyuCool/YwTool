@@ -16,6 +16,7 @@
  */
 import { api } from './api.js';
 import { esc, toast, canModule } from './ui.js';
+import { renderMarkdown } from './markdown.js';
 
 let panel = null;
 let entryEl = null;
@@ -75,41 +76,22 @@ let approvalCurrent = null;
 
 /* ---------------- Markdown 渲染 ---------------- */
 
-function inlineMarkdown(text) {
-    let h = esc(text);
-    h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    h = h.replace(/`([^`]+)`/g, '<code>$1</code>');
-    h = h.replace(/\n/g, '<br>');
-    return h;
-}
-
 function renderContent(text) {
     lastRenderIds = [];
-    const parts = String(text || '').split(/```/);
-    let out = '';
-    for (let i = 0; i < parts.length; i++) {
-        if (i % 2 === 1) {
-            let block = parts[i];
-            let lang = 'code';
-            const nl = block.indexOf('\n');
-            if (nl >= 0) { lang = block.slice(0, nl).trim() || lang; block = block.slice(nl + 1); }
-            const id = ++codeSeq;
-            codeStore[id] = block;
-            lastRenderIds.push(id);
-            out += `<div class="ai-code">
+    return renderMarkdown(text, (lang, code) => {
+        const id = ++codeSeq;
+        codeStore[id] = code;
+        lastRenderIds.push(id);
+        return `<div class="ai-code">
                 <div class="ai-code-head"><span>${esc(lang)}</span>
                     <button class="ai-copy" data-code="${id}">复制</button></div>
-                <pre><code>${esc(block)}</code></pre>
+                <pre><code>${esc(code)}</code></pre>
             </div>`;
-        } else {
-            out += inlineMarkdown(parts[i]);
-        }
-    }
-    return out;
+    });
 }
 
 /** 回复中是否含代码块 */
-const hasCode = text => String(text || '').split(/```/).length >= 3;
+const hasCode = text => String(text || '').includes('```');
 
 function actionsRow(codeId) {
     return `<div class="ai-msg-actions">
@@ -118,9 +100,9 @@ function actionsRow(codeId) {
     </div>`;
 }
 
-function actionsHtml(text) {
-    if (!hasCode(text) || !lastRenderIds.length) return '';
-    return actionsRow(lastRenderIds[0]);
+/** 依据最近一次 renderContent 产出的代码块决定是否给「保存为脚本 / 复制」 */
+function actionsHtml() {
+    return lastRenderIds.length ? actionsRow(lastRenderIds[0]) : '';
 }
 
 /* ---------------- 消息渲染 ---------------- */
@@ -128,9 +110,22 @@ function actionsHtml(text) {
 function bubble(role, text, { withActions = false } = {}) {
     const el = document.createElement('div');
     el.className = `ai-msg ${role}`;
-    el.innerHTML = `<div class="ai-msg-bubble">${renderContent(text) || ' '}</div>${withActions ? actionsHtml(text) : ''}`;
+    const body = renderContent(text) || ' ';
+    el.innerHTML = `<div class="ai-msg-bubble">${body}</div>${withActions ? actionsHtml() : ''}`;
     if (withActions && lastRenderIds.length) el.dataset.codeId = String(lastRenderIds[0]);
     return el;
+}
+
+const NEAR_BOTTOM_PX = 60;
+let autoFollow = true;     // 用户是否停在底部：上翻后停止跟随，避免打断阅读
+
+const atBottom = () => !chatEl || chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight <= NEAR_BOTTOM_PX;
+
+/** 仅在用户本来就在底部时才跟随新内容；发送消息 / 加载历史时强制贴底 */
+function scrollToBottom(force = false) {
+    if (!chatEl) return;
+    if (!force && !autoFollow) return;
+    chatEl.scrollTop = chatEl.scrollHeight;
 }
 
 function paintEmpty() {
@@ -146,7 +141,7 @@ function appendMessage(role, text, { streaming = false } = {}) {
         // 模型首包/工具调用前可能静默数秒到一分钟，先给可见反馈，避免误以为无响应
         el.querySelector('.ai-msg-bubble').innerHTML = '<span class="muted">思考中…（Agent 模式含工具调用与网络等待，最长 60 秒）</span>';
     }
-    chatEl.scrollTop = chatEl.scrollHeight;
+    scrollToBottom(true);
     return el;
 }
 
@@ -155,13 +150,14 @@ function finalizeStreaming(text) {
     collapseThinking();
     // 思考区保留在消息内供展开回看（不进历史库，刷新即失）
     const thinkHtml = thinkingEl ? thinkingEl.outerHTML : '';
+    const body = renderContent(text) || ' ';
     streamingEl.innerHTML =
-        thinkHtml + `<div class="ai-msg-bubble">${renderContent(text) || ' '}</div>${actionsHtml(text)}`;
+        thinkHtml + `<div class="ai-msg-bubble">${body}</div>${actionsHtml()}`;
     const t = streamingEl.querySelector('.ai-thinking');
     if (t) bindThinkingToggle(t);
     if (lastRenderIds.length) streamingEl.dataset.codeId = String(lastRenderIds[0]);
     finishStreaming();
-    chatEl.scrollTop = chatEl.scrollHeight;
+    scrollToBottom();
 }
 
 function updateStreaming(delta) {
@@ -169,7 +165,7 @@ function updateStreaming(delta) {
     collapseThinking(); // 首个正文 delta → 思考区自动收起为「已思考 X 秒」
     streamingRaw += delta;
     streamingEl.querySelector('.ai-msg-bubble').innerHTML = renderContent(streamingRaw) || ' ';
-    chatEl.scrollTop = chatEl.scrollHeight;
+    scrollToBottom();
 }
 
 /* ---------------- 思考过程区 ---------------- */
@@ -207,7 +203,7 @@ function updateReasoning(delta) {
     }
     thinkingRaw += delta;
     thinkingEl.querySelector('.ai-thinking-body').textContent = thinkingRaw;
-    chatEl.scrollTop = chatEl.scrollHeight;
+    scrollToBottom();
 }
 
 function collapseThinking() {
@@ -288,7 +284,7 @@ function renderStep(payload) {
             <span class="ai-step-args">${esc(stepSummary(payload.summary, 120))}</span>
             ${payload.question ? `<div class="ai-report-question">${esc(payload.question)}</div>` : ''}`;
         chatEl.appendChild(el);
-        chatEl.scrollTop = chatEl.scrollHeight;
+        scrollToBottom();
         return;
     }
 
@@ -302,7 +298,7 @@ function renderStep(payload) {
             <span class="ai-step-status">执行中…</span>`;
         chatEl.appendChild(el);
         stepEls[key] = el;
-        chatEl.scrollTop = chatEl.scrollHeight;
+        scrollToBottom();
         return;
     }
 
@@ -318,7 +314,7 @@ function renderStep(payload) {
             : result.rowCount !== undefined ? `${result.rowCount} 行` : (result.scriptId ? `${result.name} ${result.version}` : '完成'))
         : (result.error || '失败');
     el.querySelector('.ai-step-status').textContent = detail;
-    chatEl.scrollTop = chatEl.scrollHeight;
+    scrollToBottom();
 }
 
 /* ---------------- 上下文感知 ---------------- */
@@ -1054,6 +1050,7 @@ function bindEvents() {
     }
 
     // 对话区：代码块复制 / 消息级操作（保存为脚本、复制、保存表单）
+    chatEl.addEventListener('scroll', () => { autoFollow = atBottom(); });
     chatEl.addEventListener('click', e => {
         const copyBtn = e.target.closest('.ai-copy');
         if (copyBtn) { copyCode(copyBtn.dataset.code); return; }

@@ -23,7 +23,7 @@ const ssh = require('./ssh');
 const containers = require('./containers');
 
 /** 结果文本截断长度（避免长结果撑爆上下文窗口） */
-const MAX_RESULT_CHARS = 1800;
+const MAX_RESULT_CHARS = 3500;
 
 const clamp = text => {
     const s = String(text === undefined || text === null ? '' : text);

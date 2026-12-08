@@ -73,7 +73,8 @@ function dispatch(t) {
         ticketId: t.id, controller, cfg, abortReason: '', abortKind: 'blocked',
         lastHeartbeat: Date.now(), lastRound: 0, lastCallHash: '', sameHashCount: 0, awaitingApproval: false,
         routerRoleId: cfg0.routerRoleId, workerRoleId: cfg0.workerRoleId,
-        reportProfileId: cfg0.reportProfileId, reportRoleId: cfg0.reportRoleId
+        reportProfileId: cfg0.reportProfileId, reportRoleId: cfg0.reportRoleId,
+        execMode: cfg0.execMode
     };
     slots.set(slotId, slot);
     t.pendingRun = false;
@@ -130,7 +131,8 @@ async function pushStoppedReport(t, slot) {
 }
 
 async function runAssignment(t, slot) {
-    const cfg = agentCfg();
+    const currentCfg = agentCfg();
+    const cfg = { ...currentCfg, execMode: slot.execMode || currentCfg.execMode };
     const remaining = Math.max(1, t.budget.maxRounds - (t.roundsUsed || 0));
     const abort = (kind, reason) => { slot.abortKind = kind; slot.abortReason = reason; slot.controller.abort(); };
 
@@ -256,17 +258,20 @@ async function runAssignment(t, slot) {
         error = err;
     }
 
-    slots.delete(t.assignment.slotId);
-    t.assignment.active = false;
+    // slot 延后到终报落库再释放：report 节点模型调用期间若提前摘除 slot，
+    // 工单会以 open+无报告状态被 stageOf 判成 'working/queued'，心跳重复派工同一张单
+    const releaseSlot = () => { slots.delete(t.assignment.slotId); t.assignment.active = false; };
 
     if (t.status === 'ended') {
         // 人工停止（Mandate 撤回）：永不自动复活
+        releaseSlot();
         store.persist();
         return;
     }
 
     if (error && (error.aborted || slot.controller.signal.aborted)) {
         if (slot.abortKind === 'stopped') {
+            releaseSlot();
             ledger.endTicket(t, 'stopped');
             await pushStoppedReport(t, slot);
             return;
@@ -292,6 +297,7 @@ async function runAssignment(t, slot) {
             t.netRetries = (t.netRetries || 0) + 1;
             t.pendingRun = true;
             t.queuedAt = Date.now() + NET_RETRY_DELAY_MS;
+            releaseSlot();
             audit.write({ type: '操作', user: 'system', detail: `AI 工单网络瞬断自动重派（第 ${t.netRetries}/2 次）「${t.title}」：${error.message.slice(0, 200)}`, result: 'success' });
             store.persist();
             broadcast('ticket', { ticketId: t.id });
@@ -309,6 +315,7 @@ async function runAssignment(t, slot) {
         const report = await reporter.finalize(t, out, slot);
         ledger.pushReport(t, report);
         if (report.status === 'dropped') {
+            releaseSlot();
             ledger.endTicket(t, 'dropped');
             return;
         }
@@ -319,6 +326,13 @@ async function runAssignment(t, slot) {
             alerts.add({ level: 'warn', title: `AI 工单受阻：${t.title}`, detail: report.summary, source: 'agentRouter:' + t.id });
         }
     }
+    // 报表等待窗口内被人工停止：chatAgent 已正常返回，abort 信号只落在这里兑现
+    if (slot.abortKind === 'stopped') {
+        releaseSlot();
+        ledger.endTicket(t, 'stopped');
+        return;
+    }
+    releaseSlot();
     store.persist();
     broadcast('ticket', { ticketId: t.id });
     dispatchQueue();
