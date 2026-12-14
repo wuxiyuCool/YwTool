@@ -14,6 +14,8 @@ const assessment = require('./assessment');
 const dispatcher = require('./dispatcher');
 const reporter = require('./reporter');
 const writeback = require('./writeback');
+// P1：审批分级/canonical hash 的唯一实现（不构成循环：approval 只依赖 store/auditLogger）
+const approval = require('./approval');
 
 const listAttention = (status) => store.list('aiAttention')
     .filter(a => !status || a.status === status).slice(-100).reverse();
@@ -21,7 +23,10 @@ const listAttention = (status) => store.list('aiAttention')
 function addAttention(t, kind, question, extra = {}) {
     const a = store.upsert('aiAttention', {
         ticketId: t.id, kind, question, status: 'open',
-        args: extra.args || null, action: extra.action || null, createdAt: store.nowText()
+        args: extra.args || null, action: extra.action || null,
+        // P1：审批条目带上 canonical hash / 风险分级 / requestId，供复用去重与失效审计
+        hash: extra.hash || '', risk: extra.risk || null, requestId: extra.requestId || '',
+        createdAt: store.nowText()
     });
     store.persist();
     broadcast('attention', { ticketId: t.id, attentionId: a.id, attentionKind: kind });
@@ -31,7 +36,10 @@ function addAttention(t, kind, question, extra = {}) {
 /** 答复 attention：question=补充信息续跑（每次干预 +N 轮并修订任务书）/ approval=批准拒绝 / writeback_failed=一键重试回写 */
 async function answerAttention(id, { text, approved } = {}, user = '-') {
     const a = store.find('aiAttention', id);
-    if (!a || a.status !== 'open') return { ok: false, message: '事项不存在或已处理' };
+    if (!a) return { ok: false, message: '事项不存在或已处理' };
+    // P1：条目已失效（execMode 切换 / 工单终态）→ 无操作 + 提示，不改状态、不续跑
+    if (a.status === 'expired') return { ok: false, message: '该审批已失效（配置或工单状态已变更），无需答复；如需执行请重新发起' };
+    if (a.status !== 'open') return { ok: false, message: '事项不存在或已处理' };
     const t = store.find('aiTickets', a.ticketId);
     a.status = 'answered';
     a.answer = (a.kind === 'approval' || a.kind === 'budget') ? (approved ? '批准' : '拒绝') : String(text || '').slice(0, 2000);
@@ -45,10 +53,21 @@ async function answerAttention(id, { text, approved } = {}, user = '-') {
             // 已批准的动作直接执行，不再重新研判（P2：批准即继续，不是加轮次重来）
             if (approved && a.action && a.action.name) {
                 // 批准写入免审缓存：续跑重放同命令不再二次弹审批
-                const h = crypto.createHash('sha256').update(a.action.name + '\u0000' + JSON.stringify(a.action.args || {})).digest('hex');
-                t.approvedCalls = t.approvedCalls || [];
-                if (!t.approvedCalls.includes(h)) t.approvedCalls.push(h);
-                if (t.approvedCalls.length > 100) t.approvedCalls = t.approvedCalls.slice(-100);
+                // P1：V2 用 approval 的 canonical hash；且仅中危入缓存，高危每次仍需审批。
+                // P1 修复（遗留无条件放行）：risk 为 null 的旧行（P1 之前落盘，实为高危）不再污染 V2 免审缓存，
+                //     改写 legacyApprovedCalls（V2 的免审 gate 与 approvedHit 都不读），
+                //     切断「旧行批准 → 同 hash 免审放行」的组合命中面。V1 保持旧语义（无论风险等级都写 approvedCalls）。
+                const v2 = approval.isEnabled();
+                const riskLevel = a.risk && a.risk.level;
+                const h = v2
+                    ? approval.hash(a.action.name, a.action.args)
+                    : crypto.createHash('sha256').update(a.action.name + '\u0000' + JSON.stringify(a.action.args || {})).digest('hex');
+                const listKey = (!v2 || riskLevel === '中危') ? 'approvedCalls' : (riskLevel ? '' : 'legacyApprovedCalls');
+                if (listKey) {
+                    t[listKey] = t[listKey] || [];
+                    if (!t[listKey].includes(h)) t[listKey].push(h);
+                    if (t[listKey].length > 100) t[listKey] = t[listKey].slice(-100);
+                }
             }
             const action = a.action && a.action.name ? `\n待执行动作：${a.action.name} ${JSON.stringify(a.action.args || {}).slice(0, 500)}（已获批准，直接执行该动作后继续）` : '';
             t.dialog.push({ role: 'user', content: `人工审批结果：${approved ? '批准' : '拒绝'}「${a.question}」。${action}\n据此继续处理。` });

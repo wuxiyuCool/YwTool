@@ -156,7 +156,10 @@ export function render() {
                             </div>
                             <div class="form-item" id="etl-src-table-wrap">
                                 <label>源表</label>
-                                <select class="select" id="etl-src-table"></select>
+                                <div class="etl-combo">
+                                    <input class="input mono" id="etl-src-table" placeholder="点击选择 / 输入关键字检索" autocomplete="off" spellcheck="false">
+                                    <div class="etl-combo-panel" id="etl-src-table-panel" style="display:none"></div>
+                                </div>
                             </div>
                         </div>
                         <div class="form-item" id="etl-src-sql-wrap" style="display:none">
@@ -236,7 +239,10 @@ export function render() {
                     <div id="etl-tgt-db">
                         <div class="form-item">
                             <label>目标表</label>
-                            <select class="select" id="etl-tgt-table"></select>
+                            <div class="etl-combo">
+                                <input class="input mono" id="etl-tgt-table" placeholder="点击选择 / 输入关键字检索" autocomplete="off" spellcheck="false">
+                                <div class="etl-combo-panel" id="etl-tgt-table-panel" style="display:none"></div>
+                            </div>
                         </div>
                         <div class="form-row">
                             <div class="form-item">
@@ -309,13 +315,14 @@ export function render() {
                     <div class="form-row">
                         <div class="form-item">
                             <label>最大行数</label>
-                            <input class="input" id="etl-limit" type="number" min="1" max="1000000" value="50000">
+                            <input class="input" id="etl-limit" type="number" min="0" value="50000" placeholder="留空 = 不限制">
+                            <div class="form-hint">留空或 0 = 不限制，读完全部源数据</div>
                         </div>
                         <div class="form-item">
                             <label>每批行数</label>
-                            <input class="input" id="etl-batch" type="number" min="1" max="5000" value="500"
+                            <input class="input" id="etl-batch" type="number" min="1" max="50000" value="500"
                                    title="留大些更快（Oracle 数组绑定建议 1000+）；PostgreSQL 会按列数自动收缩到占位符上限内">
-                            <div class="form-hint">1~5000，超上限自动取 5000</div>
+                            <div class="form-hint">1~50000，超上限自动取 50000；MySQL 大批次注意 max_allowed_packet</div>
                         </div>
                         <div class="form-item">
                             <label>失败处理</label>
@@ -384,8 +391,8 @@ function goStep(step) {
     }
     if (next === 4) paintPlanSummary();
     // 首次自动加载失败/未触发时，进入对应步骤补拉一次
-    if (next === 1 && el.srcSource.value && !el.srcTable.options.length) loadTables('source');
-    if (next === 2 && el.tgtSource.value && !el.tgtTable.options.length) loadTables('target');
+    if (next === 1 && el.srcSource.value && !el.srcTable.count()) loadTables('source');
+    if (next === 2 && el.tgtSource.value && !el.tgtTable.count()) loadTables('target');
 }
 
 function footStatus(text) {
@@ -416,28 +423,139 @@ async function loadSources() {
     fillSources();
 }
 
+/** 表清单缓存：键含连接地址，仅当数据源地址/库名变化时才重新拉取 */
+const tableCache = new Map();
+
+function tableCacheKey(sourceId) {
+    const s = sources.find(x => x.id === sourceId);
+    return s ? [sourceId, s.type, s.host, s.port, s.database].join('|') : sourceId;
+}
+
+const COMBO_RENDER_LIMIT = 200;
+
+/**
+ * 可检索表名下拉：全量清单缓存在内存，输入关键字即时过滤（表名/注释，忽略大小写）。
+ * 值只在点选 / 回车确认时变更；失焦恢复为已选表名。
+ */
+function createTableCombo(input, panel, onSelect) {
+    let tables = [];
+    let value = '';
+    let filtered = [];
+    let active = -1;
+    let open = false;
+
+    function paint() {
+        const kw = input.value.trim().toLowerCase();
+        // 输入框内容恰为已选表名（刚聚焦）时展示全量，便于重新挑选
+        filtered = (!kw || kw === value.toLowerCase())
+            ? tables
+            : tables.filter(t => `${t.name} ${t.comment || ''}`.toLowerCase().includes(kw));
+        if (active >= filtered.length) active = filtered.length - 1;
+        if (active < 0 && filtered.length) active = Math.max(0, filtered.findIndex(t => t.name === value));
+        const shown = filtered.slice(0, COMBO_RENDER_LIMIT);
+        panel.innerHTML = shown.length
+            ? shown.map((t, i) => `<div class="etl-combo-item${i === active ? ' active' : ''}" data-idx="${i}">
+                    <span class="mono">${esc(t.name)}</span>
+                    ${t.comment ? `<span class="muted">${esc(t.comment)}</span>` : ''}
+                </div>`).join('')
+                + (filtered.length > COMBO_RENDER_LIMIT
+                    ? `<div class="etl-combo-empty">共匹配 ${filtered.length} 张表，仅显示前 ${COMBO_RENDER_LIMIT} 条，请输入关键字缩小范围</div>` : '')
+            : `<div class="etl-combo-empty">${tables.length ? '无匹配表' : '（无表）'}</div>`;
+    }
+
+    function show() {
+        open = true;
+        panel.style.display = '';
+        paint();
+    }
+
+    function close() {
+        open = false;
+        panel.style.display = 'none';
+        input.value = value;
+    }
+
+    function pick(idx) {
+        const t = filtered[idx];
+        if (!t) return;
+        value = t.name;
+        input.value = value;
+        open = false;
+        panel.style.display = 'none';
+        onSelect(value);
+    }
+
+    input.addEventListener('focus', () => { active = -1; show(); input.select(); });
+    input.addEventListener('input', () => { active = 0; show(); });
+    input.addEventListener('keydown', e => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!open) { show(); return; }
+            const delta = e.key === 'ArrowDown' ? 1 : -1;
+            active = Math.min(Math.max(active + delta, 0), Math.min(filtered.length, COMBO_RENDER_LIMIT) - 1);
+            paint();
+            const node = panel.querySelector('.etl-combo-item.active');
+            if (node) node.scrollIntoView({ block: 'nearest' });
+        } else if (e.key === 'Enter') {
+            if (open) { e.preventDefault(); pick(active); }
+        } else if (e.key === 'Escape' || e.key === 'Tab') {
+            if (open) close();
+        }
+    });
+    input.addEventListener('blur', () => { if (open) close(); });
+    // mousedown 阻止默认行为：点选项时输入框不失焦，click 才能命中
+    panel.addEventListener('mousedown', e => e.preventDefault());
+    panel.addEventListener('click', e => {
+        const item = e.target.closest('.etl-combo-item');
+        if (item) pick(Number(item.dataset.idx));
+    });
+
+    return {
+        getValue: () => value,
+        setValue(name) {
+            value = name || '';
+            input.value = value;
+        },
+        count: () => tables.length,
+        setTables(list) {
+            tables = Array.isArray(list) ? list : [];
+            input.placeholder = tables.length ? '点击选择 / 输入关键字检索' : '（无表）';
+            if (value && !tables.some(t => t.name === value)) { value = ''; input.value = ''; }
+            if (open) paint();
+        },
+        reset(placeholder) {
+            tables = [];
+            value = '';
+            input.value = '';
+            input.placeholder = placeholder;
+            open = false;
+            panel.style.display = 'none';
+        }
+    };
+}
+
 async function loadTables(which) {
     const isSource = which === 'source';
     const sourceId = isSource ? el.srcSource.value : el.tgtSource.value;
-    const selectEl = isSource ? el.srcTable : el.tgtTable;
+    const combo = isSource ? el.srcTable : el.tgtTable;
     if (!sourceId) {
-        selectEl.innerHTML = '<option value="">请选择数据源</option>';
+        combo.reset('请选择数据源');
         return;
     }
-    // 数据源自动选中时不会触发 change，进入页面即给占位并拉取（大库清单需数秒）
-    if (!selectEl.options.length || selectEl.options[0].value !== '') {
-        selectEl.innerHTML = '<option value="">表清单加载中…</option>';
+    const key = tableCacheKey(sourceId);
+    if (tableCache.has(key)) {
+        combo.setTables(tableCache.get(key));
+        return;
     }
+    combo.reset('表清单加载中…');
     try {
         const res = await api.sql.tables(sourceId);
         const tables = (res && res.ok) ? (res.tables || []) : [];
-        selectEl.innerHTML = tables.length
-            ? tables.map(t => `<option value="${esc(t.name)}">${esc(t.name)}${t.comment ? ' · ' + esc(t.comment) : ''}</option>`).join('')
-            : '<option value="">（无表）</option>';
-        if (isSource) state.source.table = selectEl.value;
-        else state.target.table = selectEl.value;
+        if (res && res.ok) tableCache.set(key, tables);
+        combo.setTables(tables);
         if (!res || !res.ok) toast((res && res.message) || '表清单加载失败', 'warn');
     } catch (err) {
+        combo.reset('表清单加载失败，重新选择数据源重试');
         toast('表清单加载失败：' + err.message, 'warn');
     }
 }
@@ -459,7 +577,7 @@ function syncSourceFromDom() {
         : (el.textFormat.value || 'csv');
     if (kind === 'db') {
         state.source.mode = el.srcMode.value;
-        state.source.table = el.srcTable.value;
+        state.source.table = el.srcTable.getValue();
         state.source.sql = el.srcSql.value;
         state.source.columns = el.srcCols.value;
         state.source.where = el.srcWhere.value;
@@ -469,12 +587,13 @@ function syncSourceFromDom() {
 function syncTargetFromDom() {
     state.target.kind = el.tgtKind.value;
     state.target.sourceId = el.tgtSource.value;
-    state.target.table = el.tgtTable.value;
+    state.target.table = el.tgtTable.getValue();
     state.target.mode = el.tgtMode.value;
     state.target.keyColumns = el.keyCols.value;
     state.target.clearFirst = el.clearFirst.checked;
     state.target.format = el.tgtFormat.value;
-    state.options.limit = Number(el.limit.value) || 50000;
+    const rawLimit = el.limit.value.trim();
+    state.options.limit = rawLimit === '' ? 0 : Math.max(0, Math.floor(Number(rawLimit)) || 0);
     state.options.batchSize = Number(el.batch.value) || 500;
     state.options.emptyAsNull = el.emptyNull.checked;
     state.options.stopOnError = el.stopOnError.value === 'true';
@@ -813,8 +932,11 @@ async function dryRun() {
     try {
         const res = await api.etl.run({ ...task, options: { ...task.options, dryRun: true } });
         if (res && res.ok && res.dryRun) {
+            const plannedText = res.plannedRows === null || res.plannedRows === undefined
+                ? '全部源数据（不限行数）'
+                : `${esc(res.plannedRows)} 行 / ${esc(res.plannedBatches)} 批`;
             el.result.innerHTML = `<div class="alert info" style="margin-top:12px">
-                <span><strong>试运行通过</strong>：计划处理 ${esc(res.plannedRows)} 行 / ${esc(res.plannedBatches)} 批 ·
+                <span><strong>试运行通过</strong>：计划处理 ${plannedText} ·
                 目标 ${res.targetKind === 'db' ? esc(res.targetTable) : esc(res.filePath || '文件')}
                 ${res.modeLabel ? '（' + esc(res.modeLabel) + '）' : ''}<br>
                 ${res.sampleSql ? `<span class="mono" style="font-size:12px">${esc(res.sampleSql)}</span>` : ''}
@@ -944,15 +1066,15 @@ function applyTask(task) {
     el.clearFirst.checked = !!state.target.clearFirst;
     el.tgtFormat.value = state.target.format || 'csv';
     el.tgtPath.value = state.target.filePath || '';
-    el.limit.value = state.options.limit || 50000;
+    el.limit.value = Number(state.options.limit) > 0 ? state.options.limit : '';
     el.batch.value = state.options.batchSize || 500;
     el.emptyNull.checked = state.options.emptyAsNull !== false;
     el.stopOnError.value = state.options.stopOnError === false ? 'false' : 'true';
     paintKindVisibility();
 
     Promise.all([loadTables('source'), loadTables('target')]).then(() => {
-        if (state.source.table) el.srcTable.value = state.source.table;
-        if (state.target.table) el.tgtTable.value = state.target.table;
+        if (state.source.table) el.srcTable.setValue(state.source.table);
+        if (state.target.table) el.tgtTable.setValue(state.target.table);
         return api.etl.preview(sourcePayload(), targetPayload());
     }).then(res => {
         if (res && res.ok) {
@@ -1025,7 +1147,8 @@ export async function mount(root) {
         prev: q('#etl-prev'), next: q('#etl-next'), footStatus: q('#etl-foot-status'),
 
         srcKind: q('#etl-src-kind'), srcSourceWrap: q('#etl-src-source-wrap'), srcSource: q('#etl-src-source'),
-        srcDb: q('#etl-src-db'), srcMode: q('#etl-src-mode'), srcTableWrap: q('#etl-src-table-wrap'), srcTable: q('#etl-src-table'),
+        srcDb: q('#etl-src-db'), srcMode: q('#etl-src-mode'), srcTableWrap: q('#etl-src-table-wrap'),
+        srcTable: createTableCombo(q('#etl-src-table'), q('#etl-src-table-panel'), name => { state.source.table = name; }),
         srcSqlWrap: q('#etl-src-sql-wrap'), srcSql: q('#etl-src-sql'), srcCols: q('#etl-src-cols'), srcWhere: q('#etl-src-where'),
         srcFile: q('#etl-src-file'), fileInfo: q('#etl-file-info'), hasHeader: q('#etl-has-header'),
         srcText: q('#etl-src-text'), textFormat: q('#etl-text-format'), textDelim: q('#etl-text-delim'), textContent: q('#etl-src-text-content'),
@@ -1033,7 +1156,14 @@ export async function mount(root) {
         pickFile: q('#etl-pick-file'), loadSource: q('#etl-load-source'),
 
         tgtKind: q('#etl-tgt-kind'), tgtSourceWrap: q('#etl-tgt-source-wrap'), tgtSource: q('#etl-tgt-source'),
-        tgtDb: q('#etl-tgt-db'), tgtTable: q('#etl-tgt-table'), tgtMode: q('#etl-tgt-mode'), keyCols: q('#etl-key-cols'),
+        tgtDb: q('#etl-tgt-db'),
+        tgtTable: createTableCombo(q('#etl-tgt-table'), q('#etl-tgt-table-panel'), name => {
+            state.target.table = name;
+            state.targetColumns = [];
+            // 选定目标表即自动读取表结构并刷新映射匹配，无需再手动点「读取目标结构」
+            if (name && el.tgtKind.value === 'db') readTarget();
+        }),
+        tgtMode: q('#etl-tgt-mode'), keyCols: q('#etl-key-cols'),
         clearFirst: q('#etl-clear-first'), modeHint: q('#etl-mode-hint'),
         tgtFile: q('#etl-tgt-file'), tgtFormat: q('#etl-tgt-format'), tgtPath: q('#etl-tgt-path'), pickSave: q('#etl-pick-save'),
         tgtStatus: q('#etl-tgt-status'), tgtPreview: q('#etl-tgt-preview'), loadTarget: q('#etl-load-target'),
@@ -1070,8 +1200,7 @@ export async function mount(root) {
     /* 源配置 */
     el.srcKind.addEventListener('change', () => { paintKindVisibility(); });
     el.srcMode.addEventListener('change', () => { paintKindVisibility(); });
-    el.srcSource.addEventListener('change', () => { state.source.sourceId = el.srcSource.value; loadTables('source'); });
-    el.srcTable.addEventListener('change', () => { state.source.table = el.srcTable.value; });
+    el.srcSource.addEventListener('change', () => { state.source.sourceId = el.srcSource.value; state.source.table = ''; loadTables('source'); });
     el.hasHeader.addEventListener('change', () => { state.source.hasHeader = el.hasHeader.checked; });
     el.pickFile.addEventListener('click', async () => {
         const res = await api.etl.pickFile('open');
@@ -1087,13 +1216,7 @@ export async function mount(root) {
 
     /* 目标配置 */
     el.tgtKind.addEventListener('change', () => { paintKindVisibility(); });
-    el.tgtSource.addEventListener('change', () => { state.target.sourceId = el.tgtSource.value; loadTables('target'); });
-    el.tgtTable.addEventListener('change', () => {
-        state.target.table = el.tgtTable.value;
-        state.targetColumns = [];
-        // 选定目标表即自动读取表结构并刷新映射匹配，无需再手动点「读取目标结构」
-        if (el.tgtTable.value && el.tgtKind.value === 'db') readTarget();
-    });
+    el.tgtSource.addEventListener('change', () => { state.target.sourceId = el.tgtSource.value; state.target.table = ''; state.targetColumns = []; loadTables('target'); });
     el.tgtMode.addEventListener('change', () => { el.modeHint.textContent = MODE_HINT[el.tgtMode.value] || ''; });
     el.pickSave.addEventListener('click', async () => {
         const res = await api.etl.pickFile('save');
@@ -1183,8 +1306,9 @@ export async function mount(root) {
             if (payload.phase === 'done') {
                 el.progressFill.style.width = '100%';
             } else {
-                const limit = Number(state.options.limit) || 50000;
-                const percent = Math.min(98, Math.max(2, Math.round((read / limit) * 100)));
+                // 不限行数时用源总行数估算进度；总数未知则停在 98% 直到 done
+                const limit = Number(state.options.limit) || Number(state.preview && state.preview.total) || 0;
+                const percent = limit ? Math.min(98, Math.max(2, Math.round((read / limit) * 100))) : 98;
                 el.progressFill.style.width = percent + '%';
             }
         });

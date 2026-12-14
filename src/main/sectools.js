@@ -110,6 +110,44 @@ function cipher(payload = {}) {
 
 const cipherList = () => Object.keys(CIPHERS);
 
+/* ---------------- sg 密码解密（3DES-CBC · Hex 密钥/IV · 去填充） ---------------- */
+
+const SG_DEFAULT_KEY = '6C4E60E55552386C759569836DC0F83869836DC0F838C0F7';
+const SG_DEFAULT_IV = '0102030405060708';
+
+/** xxd 风格十六进制视图：偏移 + 每 2 字节一组 + 右侧可见字符 */
+function hexDump(buf) {
+    const lines = [];
+    for (let i = 0; i < buf.length; i += 16) {
+        const chunk = buf.subarray(i, i + 16);
+        const groups = [];
+        for (let j = 0; j < chunk.length; j += 2) groups.push(chunk.subarray(j, j + 2).toString('hex'));
+        const text = Array.from(chunk, b => (b >= 0x20 && b <= 0x7e) ? String.fromCharCode(b) : '.').join('');
+        lines.push(i.toString(16).padStart(8, '0') + ': ' + groups.join(' ').padEnd(39, ' ') + '  ' + text);
+    }
+    return lines.join('\n');
+}
+
+function sgDecrypt(payload = {}) {
+    try {
+        const keyHex = String(payload.key || SG_DEFAULT_KEY).replace(/\s+/g, '');
+        const ivHex = String(payload.iv || SG_DEFAULT_IV).replace(/\s+/g, '');
+        if (!/^[0-9a-fA-F]{48}$/.test(keyHex)) return { ok: false, message: '密钥应为 48 位 Hex 字符（24 字节）' };
+        if (!/^[0-9a-fA-F]{16}$/.test(ivHex)) return { ok: false, message: 'IV 应为 16 位 Hex 字符（8 字节）' };
+        const data = Buffer.from(String(payload.data || '').replace(/\s+/g, ''), 'base64');
+        if (!data.length) return { ok: false, message: '请输入 Base64 密文' };
+        if (data.length % 8) return { ok: false, message: '密文字节数须为 8 的倍数（Base64 不完整或解码失败）' };
+        const d = crypto.createDecipheriv('des-ede3-cbc', Buffer.from(keyHex, 'hex'), Buffer.from(ivHex, 'hex'));
+        d.setAutoPadding(false);
+        const out = Buffer.concat([d.update(data), d.final()]);
+        // 口令为可见 ASCII；nopad 解出的填充字节（0x00 / PKCS 尾）不可见，直接滤掉
+        const text = Array.from(out, b => (b >= 0x20 && b <= 0x7e) ? String.fromCharCode(b) : '').join('');
+        return { ok: true, text, hex: out.toString('hex'), hexdump: hexDump(out), bytes: out.length };
+    } catch (err) {
+        return { ok: false, message: err.message };
+    }
+}
+
 /* ---------------- JWT ---------------- */
 
 const b64url = s => Buffer.from(s, 'base64').toString('utf8');
@@ -321,4 +359,4 @@ const driverStatus = async () => {
     };
 };
 
-module.exports = { hash, cipher, cipherList, hmac, pbkdf2, codec, rsa, jwt, qrGenerate, qrDecode, driverStatus };
+module.exports = { hash, cipher, cipherList, sgDecrypt, hmac, pbkdf2, codec, rsa, jwt, qrGenerate, qrDecode, driverStatus };

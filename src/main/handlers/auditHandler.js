@@ -13,11 +13,18 @@ function setup(ipcMain) {
 
     ipcMain.handle('audit:stats', () => audit.stats());
 
-    /** 前端手动补记（如导出、查看等交互） */
-    ipcMain.handle('audit:append', (e, entry) => audit.write({
-        ...entry,
-        user: (entry && entry.user) || (store.get('config') || {}).currentUser
-    }));
+    /** 前端手动补记（如导出、查看等交互）
+     *  只接受固定字段：渲染层不得借 auditLogger 的 extras 透传往日志里注入任意键（大对象 / 伪造结构化字段） */
+    ipcMain.handle('audit:append', (e, entry) => {
+        const src = entry && typeof entry === 'object' ? entry : {};
+        return audit.write({
+            type: src.type,
+            user: src.user || (store.get('config') || {}).currentUser,
+            source: src.source,
+            detail: src.detail,
+            result: src.result
+        });
+    });
 
     ipcMain.handle('audit:cleanup', (e, days) => {
         const removed = audit.cleanup(days || (store.get('config') || {}).logRetentionDays);

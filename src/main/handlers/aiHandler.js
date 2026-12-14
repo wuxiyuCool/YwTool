@@ -40,20 +40,100 @@ let approvalSeq = 0;
 /** username → AbortController：进行中的对话，供「停止生成」中止 */
 const activeChats = new Map();
 
-/** 推送审批请求到渲染层，等待用户同意/拒绝；超时或窗口销毁视为拒绝 */
-function requestApproval(sender, info) {
+/** 推送审批请求到渲染层，等待用户同意/拒绝；
+ *  V2：超时 / 窗口销毁 fail-closed 为 unavailable（不再伪装成「用户拒绝」），payload 字段齐全；
+ *      signal 中止（用户点「停止生成」）立即结算为 cancelled，不再挂到 120s 超时；
+ *  V1（flag 关闭）：保持旧语义（超时自动拒绝、只推 name/label/args） */
+function requestApproval(sender, info, signal) {
     return new Promise(resolve => {
-        if (!sender || sender.isDestroyed()) return resolve(false);
-        const requestId = `ap_${Date.now()}_${++approvalSeq}`;
+        const v2 = approvalV2();
+        if (!v2) {
+            if (!sender || sender.isDestroyed()) return resolve(false);
+            const rid = `ap_${Date.now()}_${++approvalSeq}`;
+            const t = setTimeout(() => {
+                if (pendingApprovals.has(rid)) {
+                    pendingApprovals.delete(rid);
+                    audit.write({ type: '拦截', user: operator(), result: 'blocked', detail: `AI Agent 执行审批超时未确认，自动拒绝：${info.label}` });
+                    resolve(false);
+                }
+            }, APPROVAL_TIMEOUT_MS);
+            pendingApprovals.set(rid, { resolve, timer: t });
+            sender.send('ai:approval', { requestId: rid, name: info.name, label: info.label, args: info.args });
+            return;
+        }
+        // P1：四值由 approval.request 依据 info.__outcome 归一；面板只做 presenter，不伪装成拒绝
+        const settle = outcome => {
+            if (outcome) info.__outcome = outcome;
+            resolve(false);
+        };
+        if (!sender || sender.isDestroyed()) return settle('unavailable');
+        const requestId = info.requestId || `ap_${Date.now()}_${++approvalSeq}`;
+        const cleanups = [];
+        const finish = outcome => {
+            const pending = pendingApprovals.get(requestId);
+            if (!pending) return;
+            pendingApprovals.delete(requestId);
+            clearTimeout(pending.timer);
+            // 监听必须随结算移除：否则长对话会在 sender 上累积 destroyed / abort 监听
+            cleanups.forEach(fn => { try { fn(); } catch { /* ignore */ } });
+            settle(outcome);
+        };
+        // 超时必须是 120000 字面量（回放夹具按 ms===120000 压缩）
         const timer = setTimeout(() => {
-            if (pendingApprovals.has(requestId)) {
-                pendingApprovals.delete(requestId);
-                audit.write({ type: '拦截', user: operator(), result: 'blocked', detail: `AI Agent 执行审批超时未确认，自动拒绝：${info.label}` });
-                resolve(false);
-            }
+            if (!pendingApprovals.has(requestId)) return;
+            audit.write({ type: '拦截', user: operator(), result: 'blocked', detail: `AI Agent 执行审批超时未确认，通道不可用：${info.label}` });
+            finish('unavailable');
         }, APPROVAL_TIMEOUT_MS);
-        pendingApprovals.set(requestId, { resolve, timer });
-        sender.send('ai:approval', { requestId, name: info.name, label: info.label, args: info.args });
+        const onDestroyed = () => finish('unavailable');
+        const onAbort = () => finish('cancelled');
+        const canListenAbort = !!(signal && typeof signal.addEventListener === 'function');
+        if (canListenAbort) cleanups.push(() => signal.removeEventListener('abort', onAbort));
+        pendingApprovals.set(requestId, { resolve, timer, info, finish });
+        // 等待中途窗口被销毁（入口处只判一次不够）：补 destroyed 监听
+        if (typeof sender.once === 'function') {
+            sender.once('destroyed', onDestroyed);
+            cleanups.push(() => { if (typeof sender.removeListener === 'function') sender.removeListener('destroyed', onDestroyed); });
+        }
+        // 用户点「停止生成」：在等审批立即作废（cancelled），不再等人工答复或 120s 超时
+        if (canListenAbort) {
+            if (signal.aborted) return finish('cancelled');
+            signal.addEventListener('abort', onAbort);
+        }
+        if (sender.isDestroyed()) return finish('unavailable');
+        // payload 字段齐全（ticketId/target/risk/similar/round 供面板展示风险与相似历史）；
+        // name/args 保留以兼容既有渲染层
+        sender.send('ai:approval', {
+            requestId,
+            ticketId: info.ticketId || '',
+            tool: info.tool || info.name,
+            name: info.name,
+            label: info.label,
+            args: info.args,
+            command: info.command || '',
+            target: info.target || null,
+            risk: info.risk || null,
+            similar: info.similar || { count: 0, lastAt: '', lastOutcome: '' },
+            round: info.round || 1
+        });
+    });
+}
+
+// P1：审批模块（缺失时退回旧路径）；flag 由 approval.isEnabled 统一判定（SGOPS_APPROVAL_V2=0 可回退）
+const approvalMod = (() => { try { return require('../agent/approval'); } catch { return null; } })();
+const approvalV2 = () => !!(approvalMod && approvalMod.isEnabled());
+
+// P1：execMode 切到 auto/observe 或工单终态时，approval 会回调全局结算器 → 面板在等的审批一并 unavailable。
+// P1 修复（跨会话误伤）：结算器现在带 scope —— scope.ticketId 为空 = 全局失效（全部结算）；
+//     否则只结算**该工单**的面板等待者，无关工单的终态不得把其他会话的 pending 审批打成 unavailable。
+if (approvalMod) {
+    approvalMod.registerGlobalSettler((reason, scope = {}) => {
+        if (!approvalV2()) return;
+        const tid = String((scope && scope.ticketId) || '');
+        for (const [requestId, pending] of [...pendingApprovals.entries()]) {
+            if (tid && String((pending.info && pending.info.ticketId) || '') !== tid) continue;
+            if (typeof pending.finish === 'function') pending.finish('unavailable');
+            else { clearTimeout(pending.timer); pendingApprovals.delete(requestId); pending.resolve(false); }
+        }
     });
 }
 
@@ -242,7 +322,7 @@ function setup(ipcMain) {
     }));
 
     ipcMain.handle('ai:agent:save', (e, payload = {}) => {
-        const result = ai.saveAgentConfig(payload);
+        const result = ai.saveAgentConfig(payload, operator());
         if (!result.ok) return result;
         const agent = result.agent;
         const total = agentTools.toolCatalog().length;
@@ -451,13 +531,17 @@ function setup(ipcMain) {
                     model: ai.resolveModel(user),
                     user,
                     system,
-                    agent: state.global,
+                    agent: { ...state.global, __liveExecMode: true },
                     scope: cleanScope,
                     signal: controller.signal,
                     onRetry,
-                    // 审批回路：approve 模式高危执行前推 ai:approval（120s 超时视为拒绝）；
+                    // 审批回路：approve 模式高危执行前推 ai:approval（120s 超时 / 窗口销毁 → unavailable，fail-closed）；
                     // observe 模式工具层直接 dryRun 不走审批；auto 免审
-                    approve: state.global.execMode === 'auto' ? null : info => requestApproval(sender, info),
+                    // V2：approver 始终提供（决策链自己按最新 execMode 判定）——否则对话中途 auto→approve 会永久 unavailable；
+                    //     V1：保持旧语义（快照 auto 时传 null）
+                    approve: (approvalV2() || state.global.execMode !== 'auto')
+                        ? info => requestApproval(sender, info, controller.signal)
+                        : null,
                     onDelta: delta => send({ channel: 'ai:stream', delta }),
                     onReasoning,
                     onCompressed,
@@ -504,13 +588,19 @@ function setup(ipcMain) {
         return { ok: true };
     });
 
-    /** 用户对 Agent 高危执行的审批回执：同意/拒绝 → resolve 对应 requestApproval */
+    /** 用户对 Agent 高危执行的审批回执：同意/拒绝 → 结算对应 requestApproval */
     ipcMain.handle('ai:approval:reply', (e, { requestId, approved } = {}) => {
-        const pending = pendingApprovals.get(String(requestId || ''));
+        const rid = String(requestId || '');
+        const pending = pendingApprovals.get(rid);
         if (!pending) return { ok: false, message: '审批请求已过期或不存在' };
-        clearTimeout(pending.timer);
-        pendingApprovals.delete(String(requestId));
-        pending.resolve(!!approved);
+        if (typeof pending.finish === 'function') {
+            // V2：走统一结算入口（四值归一 + 监听清理），不再自行 resolve
+            pending.finish(approved ? 'allowed-once' : 'rejected');
+        } else {
+            clearTimeout(pending.timer);
+            pendingApprovals.delete(rid);
+            pending.resolve(!!approved);
+        }
         audit.write({
             type: '操作', user: operator(), result: approved ? 'success' : 'blocked',
             detail: `用户${approved ? '同意' : '拒绝'}了 AI Agent 的高危执行请求`

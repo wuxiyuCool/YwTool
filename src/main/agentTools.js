@@ -21,6 +21,12 @@ const audit = require('./auditLogger');
 const dbAdapters = require('./dbAdapters');
 const ssh = require('./ssh');
 const containers = require('./containers');
+// P1：审批决策链 / 四值 / payload / 审计 / 失效的唯一实现（flag 关闭时本文件走旧路径）
+const approval = require('./agent/approval');
+// P2 工具层三段式（prepare → dispatch → settle）；flag 关闭时本文件走逐字不变的旧路径
+const toolsRuntime = require('./runtime/tools');
+// P1 新纳入审批链的工具：flag 关闭时回退旧行为（不进审批链）
+const APPROVAL_V2_TOOLS = new Set(['execute_sql', 'save_script']);
 
 /** 结果文本截断长度（避免长结果撑爆上下文窗口） */
 const MAX_RESULT_CHARS = 3500;
@@ -223,6 +229,7 @@ const TOOLS = {
         desc: '把生成的 Shell / Python 脚本保存到平台的「脚本管理」模块（同名脚本自动升版本号）',
         risk: '中危',
         gate: 'allowSaveScript',
+        needsApproval: true,
         schema: {
             type: 'object',
             properties: {
@@ -326,6 +333,7 @@ const TOOLS = {
         desc: '在已配置的数据源上执行只读 SQL（仅 SELECT / SHOW / DESC / EXPLAIN），返回前若干行结果',
         risk: '高危',
         gate: 'allowSqlExecute',
+        needsApproval: true,
         scopeKind: 'db', scopeArg: 'sourceId',
         schema: {
             type: 'object',
@@ -339,10 +347,18 @@ const TOOLS = {
         async run(args = {}, ctx = {}) {
             const sql = String(args.sql || '').trim().replace(/;+\s*$/, '');
             if (!sql) return { ok: false, error: 'SQL 为空' };
+            // 执行层同源复核（纵深防御）：硬危 SQL 族无条件拦截——审批层被绕过（免审误配 / flag 回退 /
+            // 直接调 tool.run）时仍不得下发；判定与审批层共用 approval.normalizeSql，避免两套口径漂移
+            const hard = approval.sqlHardRisk(sql);
+            if (hard) return { ok: false, error: `执行层复核拦截：${hard}，本次未下发` };
             if (!/^(select|show|desc|describe|explain)\b/i.test(sql)) {
                 return { ok: false, error: '仅允许执行 SELECT / SHOW / DESC / EXPLAIN 等只读语句' };
             }
             if (/;\s*\S/.test(sql)) return { ok: false, error: '不支持一次执行多条语句' };
+            // V2：非只读 SQL 必须携带审批授权（runTool 在决策通过后注入），否则视为审批层被绕过
+            if (approval.isEnabled() && !approval.isReadOnlySql(sql) && !ctx.__approvalGrant) {
+                return { ok: false, error: '执行层复核拦截：非只读 SQL 未取得审批授权（审批层可能被绕过），本次未下发' };
+            }
 
             const source = store.list('dbSources').find(s => s.id === String(args.sourceId || ''));
             if (!source) return { ok: false, error: '数据源不存在或已被删除' };
@@ -868,11 +884,15 @@ const toolSchemas = (allowedTools = null) => Object.values(TOOLS)
         }
     }));
 
-/** 工具元信息（供「AI 配置」页展示能力清单） */
-const toolCatalog = () => Object.values(TOOLS).map(t => ({
-    name: t.name, label: t.label, desc: t.desc, risk: t.risk, gate: t.gate,
-    scopeKind: t.scopeKind || null, needsApproval: !!t.needsApproval
-}));
+/** 工具元信息（供「AI 配置」页展示能力清单）；needsApproval 与运行时一致（V1 下 execute_sql / save_script 不进审批链） */
+const toolCatalog = () => {
+    const v2 = approval.isEnabled();
+    return Object.values(TOOLS).map(t => ({
+        name: t.name, label: t.label, desc: t.desc, risk: t.risk, gate: t.gate,
+        scopeKind: t.scopeKind || null,
+        needsApproval: !!t.needsApproval && (v2 || !APPROVAL_V2_TOOLS.has(t.name))
+    }));
+};
 
 /**
  * 执行单个工具
@@ -882,34 +902,52 @@ const toolCatalog = () => Object.values(TOOLS).map(t => ({
  * @returns {Promise<{ok:boolean, [key:string]:any}>}
  */
 async function runTool(name, args = {}, ctx = {}) {
+    const toolsV2 = toolsRuntime.isEnabled();
+    // P2：错误码只在 toolsV2 下附加，flag 关闭时返回体与旧路径逐字一致
+    const deny = (code, error, extra) => (toolsV2
+        ? { ok: false, code, error, ...extra }
+        : { ok: false, error, ...extra });
+
     const tool = TOOLS[name];
-    if (!tool) return { ok: false, error: `未知工具：${name}` };
+    if (!tool) return deny('UNKNOWN_TOOL', `未知工具：${name}`);
 
     // 开关门禁：写/执行类工具未开启时直接拒绝
     if (tool.gate && !(ctx.agent || {})[tool.gate]) {
-        return { ok: false, error: `工具「${tool.label}」未在 AI 配置中开启，请到「AI 配置 → Agent 能力」启用后重试` };
+        return deny('GATE_OFF', `工具「${tool.label}」未在 AI 配置中开启，请到「AI 配置 → Agent 能力」启用后重试`);
     }
     if (ctx.agent && ctx.agent.enabled === false) {
-        return { ok: false, error: 'Agent 总开关已关闭，无法调用任何工具' };
+        return deny('GATE_OFF', 'Agent 总开关已关闭，无法调用任何工具');
     }
     // 节点工具面：清单内的工具不下发 schema，但模型可能凭记忆调用，运行时同样拦住
     if (toolsOffFor(ctx.user, ctx.agent || {}).has(name)) {
-        return { ok: false, error: `工具「${tool.label}」已对${NODE_TOOL_POLICY[nodeOf(ctx.user)].label}关闭，请到「AI 配置 → Agent 能力」调整后重试` };
+        return deny('NODE_OFF', `工具「${tool.label}」已对${NODE_TOOL_POLICY[nodeOf(ctx.user)].label}关闭，请到「AI 配置 → Agent 能力」调整后重试`);
+    }
+
+    // P2 prepare：JSON Schema 子集校验先于 scope 圈定与审批（缺必填优先报 INVALID_ARGS，不弹审批、不下发）
+    if (toolsV2) {
+        const checked = toolsRuntime.validateArgs(tool.schema, args);
+        if (!checked.ok) {
+            return { ok: false, code: 'INVALID_ARGS', error: toolsRuntime.formatInvalidArgs(tool.name, checked.errors, args) };
+        }
     }
 
     // 目标圈定：用户在 AI 面板勾选了操作范围时，工具目标必须落在范围内
     if (tool.scopeKind) {
         const scopeErr = checkScope(tool, args, ctx);
-        if (scopeErr) return { ok: false, error: scopeErr };
+        if (scopeErr) return deny('SCOPE_DENIED', scopeErr);
     }
 
     // 执行模式三态（B3/D4）：approve=弹窗审批 · observe=演练不实执 · auto=免审
-    const execMode = ['approve', 'observe', 'auto'].includes((ctx.agent || {}).execMode)
-        ? ctx.agent.execMode
-        : ((ctx.agent || {}).execApproval === false ? 'auto' : 'approve');
+    // P1：审批决策/四值/payload/审计全部收敛到 agent/approval.js；flag 关闭时回退旧路径
+    const v2 = approval.isEnabled();
+    const execMode = v2
+        ? approval.execModeOf(ctx)
+        : (['approve', 'observe', 'auto'].includes((ctx.agent || {}).execMode)
+            ? ctx.agent.execMode
+            : ((ctx.agent || {}).execApproval === false ? 'auto' : 'approve'));
 
     // 演练模式：高危执行不下发，只记录「本来会执行什么」；黑白名单照常校验（演练也要暴露违规）
-    if (tool.needsApproval && execMode === 'observe') {
+    const dryRun = () => {
         const command = String(args.command || '');
         if (command) {
             const check = security.validate(command, { user: ctx.user, source: 'AI Agent 演练' });
@@ -920,27 +958,96 @@ async function runTool(name, args = {}, ctx = {}) {
         }
         audit.write({ type: '操作', user: ctx.user || '-', detail: `AI Agent 演练（未下发）：${tool.label} ${JSON.stringify(args).slice(0, 200)}`, result: 'success' });
         return { ok: true, dryRun: true, wouldRun: { tool: name, label: tool.label, args } };
-    }
+    };
 
-    // 执行审批：approve 模式下高危执行前请求用户确认（拒绝/超时不执行）
-    if (tool.needsApproval && execMode === 'approve' && typeof ctx.approve === 'function') {
-        const approved = await ctx.approve({ name: tool.name, label: tool.label, args });
-        if (!approved) {
-            audit.write({ type: '拦截', user: ctx.user || '-', result: 'blocked', detail: `用户拒绝了 AI Agent 执行「${tool.label}」` });
-            return { ok: false, denied: true, error: '用户拒绝了本次执行（可在对话中说明原因或换一种方式）' };
+    // P1 新增进审批链的工具（execute_sql / save_script）：flag 关闭时回退「不进审批链」的旧行为
+    const needsApproval = !!tool.needsApproval && (v2 || !APPROVAL_V2_TOOLS.has(name));
+
+    if (needsApproval && execMode === 'observe') return dryRun();
+
+    let approvalOutcome = null;
+    // V2 执行层授权：审批决策通过后注入 tool.run，供执行层同源复核（execute_sql 等）
+    let grant = null;
+    if (needsApproval && execMode === 'approve') {
+        if (v2) {
+            // 决策链 ①~⑧：只读 / 高危免审 / 中危缓存 → allow；其余 → ask
+            // 审批链路异常（store / 审计写盘失败等）必须收敛为本次 unavailable：fail-closed，且不崩整张工单
+            try {
+                const d = approval.decide({ tool, name, args, ctx });
+                // 决策链与本层 execMode 判定必须一致：dry-run 永不下发，未知动作一律 fail-closed
+                if (d.action === 'dry-run') return dryRun();
+                if (d.action !== 'ask' && d.action !== 'allow') {
+                    return {
+                        ok: false, denied: false, approval: 'unavailable',
+                        ...(toolsV2 ? { code: toolsRuntime.approvalCode('unavailable') } : {}),
+                        error: approval.TEXT.unavailable
+                    };
+                }
+                if (d.action === 'ask') {
+                    const r = await approval.request(d.payload, ctx);
+                    if (r.outcome !== 'allowed-once') {
+                        return {
+                            ok: false, denied: r.outcome !== 'unavailable', approval: r.outcome,
+                            ...(toolsV2 ? { code: toolsRuntime.approvalCode(r.outcome) } : {}),
+                            error: r.error
+                        };
+                    }
+                    approvalOutcome = 'allowed-once';
+                    // 审批等待期间工单可能已被停止/巡检中止：批准后不再下发命令
+                    if (ctx.signal && ctx.signal.aborted) {
+                        return {
+                            ok: false, denied: true, approval: 'cancelled',
+                            ...(toolsV2 ? { code: toolsRuntime.approvalCode('cancelled') } : {}),
+                            error: approval.TEXT.cancelled
+                        };
+                    }
+                }
+                grant = { mode: execMode, outcome: approvalOutcome || 'allow', reason: d.reason };
+            } catch (err) {
+                audit.write({
+                    type: '拦截', user: ctx.user || '-', result: 'blocked',
+                    detail: `AI Agent 审批链路异常，本次执行未下发：${tool.label}｜${(err && err.message) || err}`
+                });
+                return {
+                    ok: false, denied: false, approval: 'unavailable',
+                    ...(toolsV2 ? { code: toolsRuntime.approvalCode('unavailable') } : {}),
+                    error: approval.TEXT.unavailable
+                };
+            }
+        } else if (typeof ctx.approve === 'function') {
+            const approved = await ctx.approve({ name: tool.name, label: tool.label, args });
+            if (!approved) {
+                audit.write({ type: '拦截', user: ctx.user || '-', result: 'blocked', detail: `用户拒绝了 AI Agent 执行「${tool.label}」` });
+                return { ok: false, denied: true, error: '用户拒绝了本次执行（可在对话中说明原因或换一种方式）' };
+            }
+            if (ctx.signal && ctx.signal.aborted) {
+                return { ok: false, denied: true, error: '工单已中止，本次执行取消' };
+            }
         }
-        // 审批等待期间工单可能已被停止/巡检中止：批准后不再下发命令（P2）
-        if (ctx.signal && ctx.signal.aborted) {
-            return { ok: false, denied: true, error: '工单已中止，本次执行取消' };
-        }
+    } else if (v2 && needsApproval) {
+        // auto 免审：仍留痕授权来源，执行层复核据此放行
+        grant = { mode: execMode, outcome: 'allow', reason: execMode };
     }
 
     try {
-        const result = await tool.run(args, ctx);
-        if (result && typeof result === 'object' && 'content' in result) return { ...result, content: clamp(result.content) };
-        return result;
+        // 授权只经浅拷贝注入，不改调用方 ctx（避免同批次后续工具读到陈旧授权）
+        // P2：执行体只拿冻结后的 args，ctx 注入 signal + timeoutMs
+        const result = toolsV2
+            ? await tool.run(toolsRuntime.frozenArgs(args), toolsRuntime.runCtx(ctx, grant))
+            : await tool.run(args, grant ? { ...ctx, __approvalGrant: grant } : ctx);
+        const out = toolsV2
+            ? toolsRuntime.settle(result, clamp)
+            : ((result && typeof result === 'object' && 'content' in result)
+                ? { ...result, content: clamp(result.content) }
+                : result);
+        if (approvalOutcome && out && typeof out === 'object') return { ...out, approval: approvalOutcome };
+        return out;
     } catch (err) {
-        return { ok: false, error: `工具执行异常：${err.message}` };
+        const out = toolsV2
+            ? { ok: false, code: 'EXEC_ERROR', error: `工具执行异常：${err.message}` }
+            : { ok: false, error: `工具执行异常：${err.message}` };
+        if (approvalOutcome) out.approval = approvalOutcome;
+        return out;
     }
 }
 

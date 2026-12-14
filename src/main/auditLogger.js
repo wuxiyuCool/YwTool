@@ -21,6 +21,7 @@ function logFilePath(day) {
 /**
  * 写入一条审计记录（追加，永不修改历史）
  * @param {{type:string,user?:string,source?:string,detail:string,result?:string}} entry
+ * 说明：除固定字段外的其它键原样保留（审批链路需要 event/outcome/ticketId/tool/target/hash/durationMs 等结构化字段）
  */
 function write(entry) {
     ensureDirs();
@@ -33,6 +34,9 @@ function write(entry) {
         detail: entry.detail || '',
         result: entry.result || 'success'
     };
+    for (const k of Object.keys(entry)) {
+        if (!(k in record) && entry[k] !== undefined) record[k] = entry[k];
+    }
     fs.appendFileSync(logFilePath(), JSON.stringify(record) + '\n', 'utf8');
     return record;
 }

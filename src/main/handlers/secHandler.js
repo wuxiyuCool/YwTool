@@ -10,6 +10,7 @@ function setup(ipcMain) {
     ipcMain.handle('sec:hash', (e, payload) => sectools.hash(payload));
     ipcMain.handle('sec:cipher', (e, payload) => sectools.cipher(payload));
     ipcMain.handle('sec:ciphers', () => sectools.cipherList());
+    ipcMain.handle('sec:sgdecrypt', (e, payload) => sectools.sgDecrypt(payload));
     ipcMain.handle('sec:hmac', (e, payload) => sectools.hmac(payload));
     ipcMain.handle('sec:pbkdf2', (e, payload) => sectools.pbkdf2(payload));
     ipcMain.handle('sec:codec', (e, payload) => sectools.codec(payload));

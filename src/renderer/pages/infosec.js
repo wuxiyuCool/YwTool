@@ -95,6 +95,27 @@ export function render() {
         </div>
 
         <div class="card">
+            <div class="card-header"><div><div class="card-title">sg 密码解密</div>
+                <div class="card-desc">3DES-CBC · Hex 密钥/IV · 无填充（-nopad）：Base64 密文 → 明文 + xxd 十六进制视图，本机计算</div></div></div>
+            <div class="form-item"><label>密文（Base64）</label>
+                <textarea class="textarea code-input" id="sg-text" rows="2" spellcheck="false" placeholder="DgxDng7SiWsGfMkcRZNxpg=="></textarea></div>
+            <div class="form-row">
+                <div class="form-item" style="flex:2"><label>密钥（Hex，24 字节）</label>
+                    <input class="input mono" id="sg-key" spellcheck="false" value="6C4E60E55552386C759569836DC0F83869836DC0F838C0F7"></div>
+                <div class="form-item"><label>IV（Hex，8 字节）</label>
+                    <input class="input mono" id="sg-iv" spellcheck="false" value="0102030405060708"></div>
+            </div>
+            <div class="toolbar">
+                <button class="btn btn-primary btn-sm" id="sg-run">解密</button>
+                <span class="muted" id="sg-meta" style="font-size:11.5px"></span>
+                <div class="spacer"></div>
+                ${copyBtn}
+            </div>
+            ${outBox('sg-out')}
+            <pre class="code-output" id="sg-dump" style="display:none;margin-top:8px"></pre>
+        </div>
+
+        <div class="card">
             <div class="card-header"><div><div class="card-title">JWT 解析与验签</div>
                 <div class="card-desc">解码 header / payload；提供密钥时校验 HS256/384/512 签名</div></div></div>
             <div class="form-item"><textarea class="textarea code-input" id="jwt-token" rows="3" placeholder="eyJhbGciOiJIUzI1NiIs..."></textarea></div>
@@ -384,6 +405,28 @@ async function runCipher(mode) {
     }
 }
 
+async function runSgDecrypt() {
+    const data = root.querySelector('#sg-text').value.trim();
+    if (!data) { toast('请输入 Base64 密文', 'warn'); return; }
+    const res = await api.sec.sgDecrypt({
+        data,
+        key: root.querySelector('#sg-key').value.trim(),
+        iv: root.querySelector('#sg-iv').value.trim()
+    });
+    const dump = root.querySelector('#sg-dump');
+    if (res && res.ok) {
+        setOut('sg-out', res.text || '（无可打印字符，见下方十六进制视图）');
+        root.querySelector('#sg-meta').textContent = `解出 ${res.bytes} 字节`;
+        dump.style.display = '';
+        dump.textContent = res.hexdump;
+    } else {
+        setOut('sg-out', '');
+        root.querySelector('#sg-meta').textContent = '';
+        dump.style.display = 'none';
+        toast((res && res.message) || '解密失败', 'danger');
+    }
+}
+
 async function runJwt() {
     const res = await api.sec.jwt({ token: root.querySelector('#jwt-token').value, secret: root.querySelector('#jwt-secret').value });
     const box = root.querySelector('#jwt-result');
@@ -466,6 +509,7 @@ export async function mount(r) {
     root.querySelectorAll('[data-ec]').forEach(btn => btn.addEventListener('click', () => runEncode(btn.dataset.ec)));
     root.querySelector('#ci-enc').addEventListener('click', () => runCipher('encrypt'));
     root.querySelector('#ci-dec').addEventListener('click', () => runCipher('decrypt'));
+    root.querySelector('#sg-run').addEventListener('click', runSgDecrypt);
     root.querySelector('#jwt-run').addEventListener('click', runJwt);
     root.querySelector('#rg-pwd').addEventListener('click', () => runRandom('pwd'));
     root.querySelector('#rg-uuid').addEventListener('click', () => runRandom('uuid'));

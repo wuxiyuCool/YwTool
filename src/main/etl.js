@@ -38,9 +38,8 @@ const READ_BATCH = 1000;
 const WRITE_BATCH_MYSQL = 500;
 const WRITE_BATCH_ORACLE = 1000;   // executeMany 数组绑定，无多行 VALUES 的尺寸顾虑
 /** 用户可自定义的每批行数上限（留空时用上面的方言默认值） */
-const MAX_WRITE_BATCH = 5000;
-/** 单次任务行数上限（防误操作把整表搬飞） */
-const MAX_ROWS = 1000000;
+const MAX_WRITE_BATCH = 50000;
+/** options.limit 传 0 表示不限行数；未传时用默认值 */
 const DEFAULT_LIMIT = 50000;
 /** 预览样例行数 */
 const SAMPLE_ROWS = 20;
@@ -901,7 +900,8 @@ async function runEtl(task = {}, ctx = {}) {
     const { onProgress } = ctx;
     const user = ctx.user || operator();
     const options = task.options || {};
-    const limit = Math.min(Number(options.limit) || DEFAULT_LIMIT, MAX_ROWS);
+    const limit = Number(options.limit) === 0 ? Infinity
+        : Math.max(1, Number(options.limit) || DEFAULT_LIMIT);
     const started = Date.now();
 
     const report = payload => { if (typeof onProgress === 'function') onProgress(payload); };
@@ -972,13 +972,15 @@ async function runEtl(task = {}, ctx = {}) {
         }
         // 类型一致性检查：按样例推断源类型并与目标列比对（可强转的给建议，跨类的给风险告警）
         warnings.push(...typeWarningsFor(mapping, rawRows, targetColDefs));
-        const planned = source.kind === 'db' ? limit : (source.rows || []).length;
+        const planned = source.kind === 'db'
+            ? (limit === Infinity ? null : limit)
+            : Math.min((source.rows || []).length, limit);
         const batchSize = writeBatchSize(targetDb, options, Math.max(1, targetColumns.length));
         const plan = {
             ok: true, dryRun: true,
             targetKind, targetTable: targetTable || null, filePath: filePath || null,
             plannedRows: planned,
-            plannedBatches: Math.ceil(planned / batchSize),
+            plannedBatches: planned === null ? null : Math.ceil(planned / batchSize),
             targetColumns,
             mode: options.mode || 'insert',
             modeLabel: MODE_LABEL[options.mode || 'insert'],
@@ -1080,9 +1082,11 @@ async function runEtl(task = {}, ctx = {}) {
             }
         }
 
+        // 源端读取块跟随写入批大小：否则大批次会被 1000 行/次的读取切碎，达不到设定吞吐
+        const readSize = Math.max(READ_BATCH, batchSize);
         if (source.kind === 'db') {
-            for (let offset = 0; offset < limit; offset += READ_BATCH) {
-                const size = Math.min(READ_BATCH, limit - offset);
+            for (let offset = 0; offset < limit; offset += readSize) {
+                const size = Math.min(readSize, limit - offset);
                 // eslint-disable-next-line no-await-in-loop
                 const res = stripRowNum(await sourceSession.query(paginate(source.db.type, source.baseSql, offset, size)));
                 const rows = res.rows || [];
@@ -1098,9 +1102,9 @@ async function runEtl(task = {}, ctx = {}) {
         } else {
             const rows = source.rows || [];
             const capped = rows.slice(0, limit);
-            for (let i = 0; i < capped.length; i += READ_BATCH) {
+            for (let i = 0; i < capped.length; i += readSize) {
                 // eslint-disable-next-line no-await-in-loop
-                await consume(capped.slice(i, i + READ_BATCH));
+                await consume(capped.slice(i, i + readSize));
                 report({
                     phase: 'running', read: stats.read, written: stats.written,
                     batches: stats.batches, message: `已处理 ${stats.read} 行`
@@ -1232,7 +1236,7 @@ async function pickFile(kind = 'open') {
 
 module.exports = {
     FILE_FORMATS, SOURCE_KINDS, TARGET_KINDS, MODE_LABEL, IDENT, READONLY_PREFIX,
-    MAX_ROWS, DEFAULT_LIMIT, MAX_FILE_MB, XLSX_HINT,
+    MAX_WRITE_BATCH, DEFAULT_LIMIT, MAX_FILE_MB, XLSX_HINT,
     previewSource, describeTarget, runEtl,
     listTasks, listRuns, saveTask, deleteTask, pickFile,
     // 解析与转换（供自检使用）

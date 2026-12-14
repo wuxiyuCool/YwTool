@@ -8,6 +8,8 @@ const store = require('../store');
 const audit = require('../auditLogger');
 const { broadcast, agentCfg } = require('./shared');
 const dispatcher = require('./dispatcher');
+// P1：审批失效（expired + 广播 + 结算等待者）的唯一实现；本文件只负责在终态时触发
+const approval = require('./approval');
 
 const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
 
@@ -95,10 +97,15 @@ function endTicket(t, disposition) {
     t.status = 'ended';
     t.disposition = disposition;
     t.endedAt = store.nowText();
+    // P1：V2 下审批条目走 approval.expireOpen（expired + 广播 + 延后结算等待者）；
+    // 非审批条目（提问/回写失败）仍按原语义 cancelled
+    const v2 = approval.isEnabled();
     openAttention(t.id).forEach(a => {
+        if (v2 && a.kind === 'approval') return;
         a.status = 'cancelled';
         dispatcher.cancelWaiter(a.id);
     });
+    if (v2) approval.expireOpen({ ticketId: t.id, reason: `工单已结束（${disposition}）` });
     store.persist();
     broadcast('ticket', { ticketId: t.id });
 }

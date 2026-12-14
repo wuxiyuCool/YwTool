@@ -645,6 +645,7 @@ export const api = {
         hash: payload => invoke('sec:hash', payload),
         cipher: payload => invoke('sec:cipher', payload),
         ciphers: () => invoke('sec:ciphers'),
+        sgDecrypt: payload => invoke('sec:sgdecrypt', payload),
         hmac: payload => invoke('sec:hmac', payload),
         pbkdf2: payload => invoke('sec:pbkdf2', payload),
         codec: payload => invoke('sec:codec', payload),

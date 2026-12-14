@@ -16,6 +16,8 @@ const ledger = require('./ticketLedger');
 const assessment = require('./assessment');
 const attention = require('./attention');
 const reporter = require('./reporter');
+// P1：审批决策/四值/payload/审计/失效的唯一实现；本文件只做「工作台 presenter」
+const approval = require('./approval');
 
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex');
 const ROUND_TIMEOUT_MS = 120 * 1000;   // 单轮心跳超时基准（丢失超 2× 判 failed）
@@ -23,26 +25,41 @@ const NET_RETRY_DELAY_MS = 30 * 1000;  // 网络瞬断自动重派的冷却间�
 
 /** slotId → 运行态（进程内，不落盘；落盘的是 ticket.assignment） */
 const slots = new Map();
-/** attentionId → resolve（审批异步等人；重启后丢失，答复走恢复路径） */
+/** attentionId → Set<resolve>（审批异步等人；同单同 hash 复用条目时会有多个等待者） */
 const waiters = new Map();
 let slotSeq = 0;
 let initialized = false;
 let ticking = false;
 
+function addWaiter(attentionId, fn) {
+    let set = waiters.get(attentionId);
+    if (!set) { set = new Set(); waiters.set(attentionId, set); }
+    set.add(fn);
+}
+
+/** 结算某条目上的全部等待者；命中返回 true。outcome 供 approval 区分四值 */
+function settleWaiters(attentionId, value, outcome) {
+    const set = waiters.get(attentionId);
+    if (!set || !set.size) return false;
+    waiters.delete(attentionId);
+    [...set].forEach(fn => { try { fn(value, outcome); } catch { /* 单个等待者失败不阻断其余 */ } });
+    return true;
+}
+
 /** 工单终态时取消审批等待（endTicket 调用）：resolve(false) 让卡住的 worker 收尾 */
 function cancelWaiter(attentionId) {
-    const w = waiters.get(attentionId);
-    if (w) { waiters.delete(attentionId); w(false); }
+    return settleWaiters(attentionId, false, 'cancelled');
 }
 
 /** 审批答复命中在跑 worker 的等待（answerAttention 调用）；命中返回 true */
 function resolveWaiter(attentionId, approved) {
-    const w = waiters.get(attentionId);
-    if (!w) return false;
-    waiters.delete(attentionId);
-    w(!!approved);
-    return true;
+    return settleWaiters(attentionId, !!approved, '');
 }
+
+// P1：审批条目失效（execMode 切换 / 工单终态）时由 approval 回调结算等待者 → unavailable
+approval.registerSettler((attentionId, outcome) => {
+    settleWaiters(attentionId, false, outcome || 'unavailable');
+});
 
 /* ---------------- 派工与 worker slot ---------------- */
 
@@ -174,10 +191,15 @@ async function runAssignment(t, slot) {
         broadcast('ticket', { ticketId: t.id });
     }
 
+    // P1：worker 上下文对象（引用传给 chatAgent）。ticketId/round 供 approval 归属工单与轮次；
+    // __liveExecMode 让 approval 每回合重读 store 的 execMode（turn 边界生效），其余门禁仍用派工快照（D18）。
+    const agentOpts = { ...cfg, enabled: true, maxSteps: remaining, ticketId: t.id, round: 1, __liveExecMode: true };
+
     const onStep = step => {
         slot.lastHeartbeat = Date.now();
         t.assignment.lastHeartbeat = Date.now();
         if (step.type === 'call') {
+            if (Number(step.round) > 0) agentOpts.round = Number(step.round);
             if (step.round > slot.lastRound) {
                 t.roundsUsed = (t.roundsUsed || 0) + (step.round - slot.lastRound);
                 t.assignment.rounds += step.round - slot.lastRound;
@@ -202,33 +224,71 @@ async function runAssignment(t, slot) {
     // P2：①同单同命令免审——scope 冻结不变，已批准过的完全相同工具+参数恢复/续跑时直接执行；
     //     ②等待期间 awaitingApproval=true，巡检不判心跳丢失（等人不是卡死）；
     //     ③abort 感知——停止/巡检中止时立即 resolve(false)，worker 不再卡死在审批等待上
+    // P1：本闭包退化为「工作台 presenter」——决策/四值/payload/审计/失效全部在 approval.js；
+    //     这里只负责写 attention 条目、挂等待者、把四值通过 info.__outcome 回传给 approval.request。
     const approve = info => new Promise(resolve => {
-        const h = sha256(info.name + '\u0000' + JSON.stringify(info.args || {}));
-        t.approvedCalls = t.approvedCalls || [];
-        if (t.approvedCalls.includes(h)) return resolve(true);
-        const a = attention.addAttention(t, 'approval', `允许执行「${info.label}」？`, { args: info.args, action: { name: info.name, args: info.args } });
+        const v2 = approval.isEnabled();
+        // V2 用 canonical hash（键排序）；V1 保留未排序 JSON.stringify 的旧口径以保证 flag 回退等价
+        const h = v2 ? (info.hash || approval.hash(info.name, info.args))
+            : sha256(info.name + '\u0000' + JSON.stringify(info.args || {}));
+        // 经 agentTools 进来的请求带 risk（approval 已做分级）；worker 直连 o.approve 的旧调用无 risk。
+        // P1 修复（遗留无条件放行）：V2 下不再「无风险等级即无条件 resolve(true)」——
+        //   · 带 risk 的条目：只有「中危」才读免审缓存，高危/只读一律重新进审批；
+        //   · 无 risk 的旧直连调用：显式归一为中危（并写进 attention 行留痕），走中危免审策略，不再是无条件放行；
+        //   · V1 保持旧语义（!hasRisk 即读/写免审缓存），逐行等价。
+        const rawLevel = (info.risk && info.risk.level) || '';
+        const legacyRisk = v2 && !rawLevel
+            ? { level: '中危', reason: 'worker 直连 approve（无 risk 的旧调用，按中危归一）' }
+            : null;
+        const level = rawLevel || (legacyRisk ? legacyRisk.level : '');
+        const cacheRead = v2 ? level === '中危' : !rawLevel;   // 读免审缓存的门槛（V2 收紧为「仅中危」）
+        const cacheWrite = !rawLevel;                          // 写免审缓存：保持旧语义（仅无 risk 的旧直连调用）
+        if (cacheRead) {
+            t.approvedCalls = t.approvedCalls || [];
+            if (t.approvedCalls.includes(h)) return resolve(true);
+        }
+        // ⑥ 同单同 hash 已有 open 条目 → 复用不新建（并发/续跑不重复弹审）
+        let a = v2
+            ? store.list('aiAttention').find(x => x.ticketId === t.id && x.status === 'open' && x.kind === 'approval' && x.hash === h)
+            : null;
+        if (!a) {
+            a = attention.addAttention(t, 'approval', `允许执行「${info.label}」？`, {
+                args: info.args,
+                action: { name: info.name, args: info.args },
+                hash: h,
+                risk: info.risk || legacyRisk || null,
+                requestId: info.requestId || ''
+            });
+        }
+        slot.awaitingCount = (slot.awaitingCount || 0) + 1;
         slot.awaitingApproval = true;
         let settled = false;
-        const done = v => {
+        const done = (v, outcome) => {
             if (settled) return;
             settled = true;
-            slot.awaitingApproval = false;
+            slot.awaitingCount = Math.max(0, slot.awaitingCount - 1);
+            slot.awaitingApproval = slot.awaitingCount > 0;
             slot.lastHeartbeat = Date.now();
-            waiters.delete(a.id);
-            if (v) {
-                t.approvedCalls.push(h);
+            const set = waiters.get(a.id);
+            if (set) { set.delete(done); if (!set.size) waiters.delete(a.id); }
+            if (v && cacheWrite) {
+                if (!t.approvedCalls.includes(h)) t.approvedCalls.push(h);
                 if (t.approvedCalls.length > 100) t.approvedCalls = t.approvedCalls.slice(-100);
                 store.persist();
             }
-            resolve(v);
+            if (v2 && outcome) info.__outcome = outcome;
+            resolve(!!v);
         };
-        waiters.set(a.id, done);
-        if (slot.controller.signal.aborted) return done(false);
-        slot.controller.signal.addEventListener('abort', () => done(false), { once: true });
+        addWaiter(a.id, done);
+        if (slot.controller.signal.aborted) return done(false, 'cancelled');
+        slot.controller.signal.addEventListener('abort', () => done(false, 'cancelled'), { once: true });
     });
 
     let out = null;
     let error = null;
+    // P1：注册工作台 approver。dispatch 期 execMode 非 approve 时 opts.approve 仍为 null（router 回归断言），
+    // 中途把 execMode 切回 approve 时由 approval 的 approver 注册表兜底弹审（turn 边界重读）
+    approval.setApprover(t.id, approve);
     try {
         // 研判期间已被巡检/停止中止：不再空转一次模型调用，直接按 abort 语义走下方处置
         if (slot.controller.signal.aborted) {
@@ -241,7 +301,7 @@ async function runAssignment(t, slot) {
             user: 'agent-worker',
             // 执行节点绑定提示词角色（dispatch 时冻结）：仅替换基础 system 文案，权限边界不变
             system: ai.rolePrompt(slot.workerRoleId) || undefined,
-            agent: { ...cfg, enabled: true, maxSteps: remaining },
+            agent: agentOpts,
             scope: t.scope,
             signal: slot.controller.signal,
             approve: cfg.execMode === 'approve' ? approve : null,
@@ -256,6 +316,8 @@ async function runAssignment(t, slot) {
         });
     } catch (err) {
         error = err;
+    } finally {
+        approval.setApprover(t.id, null);
     }
 
     // slot 延后到终报落库再释放：report 节点模型调用期间若提前摘除 slot，
@@ -279,6 +341,15 @@ async function runAssignment(t, slot) {
         const reason = slot.abortReason || '执行被中止';
         // 异常中止：状态由平台定（abortKind），report 节点只整理报表；模型失败回落确定性报告
         const status = slot.abortKind === 'failed' ? 'failed' : 'blocked';
+        // P1：异常中止（预算耗尽/空转/心跳丢失）不走 ledger.endTicket，open 审批条目不会自动失效，
+        //     必须在此显式失效：否则残留 open 条目会让 stageOf 误判为 person/answer（阶段误判），
+        //     且被人工答复后会命中 answerAttention 的兵底（推「已获批准，直接执行」+ pendingRun=true 续跑）。
+        //     expireOpen 内部只处理 status==='open' && kind==='approval'，budget/question 不受影响；
+        //     广播复用既有 agent:updated，不新增 IPC。flag 关闭时保持旧语义（不失效）。
+        if (approval.isEnabled()) {
+            try { approval.expireOpen({ ticketId: t.id, reason: `工单异常中止（${status}）：${reason}` }); }
+            catch { /* 失效失败不阻断收尾 */ }
+        }
         const report = await reporter.exception(t, { status, reason, error, digest: workDigest(t, error) }, slot);
         ledger.pushReport(t, report);
         if (status === 'failed') {
@@ -379,6 +450,13 @@ function init() {
         audit.write({ type: '操作', user: 'system', detail: `AI 工单「${t.title}」重启中断，已带恢复注记重新排队`, result: 'success' });
     }
     store.persist();
+    // P1 修复（重启不失效）：重启后进程内 waiter 全部丢失，残留的 open 审批条目必须立即失效，
+    //     否则阶段会误显示 person/answer，且人工答复会命中 attention 兜底续跑（推「已获批准，直接执行」+ pendingRun）。
+    //     全局失效（不带 ticketId）：重启后任何残留审批都已无人等待。V1（flag 关闭）保持旧语义，不失效。
+    if (approval.isEnabled()) {
+        try { approval.expireOpen({ reason: '应用重启：审批等待者已随进程丢失，残留审批作废' }); }
+        catch { /* 失效失败不阻断启动恢复 */ }
+    }
 }
 
 /** 心跳入口（scheduler.tick 调用）：恢复 → 研判 → 派工 → 巡检 */
