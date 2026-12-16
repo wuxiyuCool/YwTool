@@ -29,20 +29,46 @@ const AGENT_TOGGLES = [
 
 export function render() {
     return `
+    <div class="page aicfg-page">
+        <header class="page-head">
+            <div class="page-head-titles">
+                <h2>AI 配置</h2>
+                <p>模型接入、Agent 能力与提示词角色的全局配置 · 仅系统管理员可修改</p>
+            </div>
+            <div class="page-head-actions">
+                <span class="badge blue" id="ai-protocol-current" style="display:none"></span>
+            </div>
+        </header>
+
+        <div class="aicfg-layout">
+            <nav class="aicfg-nav" id="aicfg-nav" role="tablist" aria-label="AI 配置分区">
+                <button type="button" class="aicfg-nav-item active" data-section="provider" role="tab" aria-selected="true">模型提供方</button>
+                <button type="button" class="aicfg-nav-item" data-section="profiles" role="tab" aria-selected="false">模型清单</button>
+                <button type="button" class="aicfg-nav-item" data-section="agent" role="tab" aria-selected="false">Agent 能力</button>
+                <button type="button" class="aicfg-nav-item" data-section="roles" role="tab" aria-selected="false">提示词角色</button>
+            </nav>
+
+            <div class="aicfg-panels">
+                <section class="aicfg-panel" data-panel="provider" role="tabpanel">
     <div class="card">
         <div class="card-header">
             <div>
                 <div class="card-title">模型接入</div>
-                <div class="card-desc">可保存多个模型档案并随时切换 · 仅两种协议，地址与模型自填 · API Key 加密存储，保存后仅掩码显示</div>
+                <div class="card-desc">协议 + 接口地址 + 模型 + API Key · 多档案可随时切换，地址与模型自填</div>
             </div>
-            <span class="badge blue" id="ai-protocol-current" style="display:none"></span>
         </div>
-        <div style="max-width:760px">
-            <div class="ai-profile-bar">
-                <select class="select" id="ai-profile-select" title="选择要编辑 / 启用的模型档案"></select>
-                <button class="btn btn-ghost btn-sm" id="ai-profile-new" data-write>＋ 新建</button>
-                <button class="btn btn-ghost btn-sm" id="ai-profile-activate" data-write title="设为全局默认：所有未单独切换档案的用户使用该模型">设为默认</button>
-                <button class="btn btn-ghost btn-sm" id="ai-profile-delete" data-write>删除</button>
+        <div class="aicfg-narrow">
+            <div class="kt-notice kt-notice-info aicfg-notice" data-notice="current">
+                <span class="kt-notice-icon">i</span>
+                <span class="kt-notice-text" id="aicfg-current-text">当前配置读取中…</span>
+            </div>
+            <div class="kt-notice kt-notice-warn aicfg-notice" data-notice="scope">
+                <span class="kt-notice-icon">!</span>
+                <span class="kt-notice-text"><strong>保存范围：</strong>模型档案为全局配置，保存后所有未单独切换档案的用户立即生效；编辑与保存仅系统管理员可执行。</span>
+            </div>
+            <div class="kt-notice kt-notice-danger aicfg-notice" data-notice="sensitive">
+                <span class="kt-notice-icon">!</span>
+                <span class="kt-notice-text"><strong>敏感设置：</strong>API Key 加密存储，保存后仅显示「已保存」掩码，任何情况下都不回显明文；留空表示不修改。请勿在共享屏幕或日志中暴露。</span>
             </div>
             <div class="form-item">
                 <label>档案名称（便于识别，留空默认用模型名）</label>
@@ -129,7 +155,42 @@ export function render() {
             </div>
         </div>
     </div>
+                </section>
 
+                <section class="aicfg-panel" data-panel="profiles" role="tabpanel" hidden>
+    <div class="card">
+        <div class="card-header">
+            <div>
+                <div class="card-title">模型清单</div>
+                <div class="card-desc">选择要编辑或设为默认的档案；多档案便于在生产 / 测试间切换</div>
+            </div>
+            <button class="btn btn-primary btn-sm" id="ai-profile-new" data-write>＋ 新建</button>
+        </div>
+        <div class="aicfg-narrow">
+            <div class="ai-profile-bar">
+                <select class="select" id="ai-profile-select" title="选择要编辑 / 启用的模型档案"></select>
+                <button class="btn btn-ghost btn-sm" id="ai-profile-activate" data-write title="设为全局默认：所有未单独切换档案的用户使用该模型">设为默认</button>
+                <button class="btn btn-ghost btn-sm" id="ai-profile-delete" data-write>删除</button>
+            </div>
+            <div class="kt-notice kt-notice-info aicfg-notice" data-notice="scope">
+                <span class="kt-notice-icon">i</span>
+                <span class="kt-notice-text"><strong>保存范围：</strong>默认档案为全局配置，影响所有未单独切换的用户；工作台里切换档案仅影响本人会话。</span>
+            </div>
+            <div class="kt-notice kt-notice-warn aicfg-notice" data-notice="sensitive">
+                <span class="kt-notice-icon">!</span>
+                <span class="kt-notice-text"><strong>敏感设置：</strong>清单只保存「是否已配置密钥」状态，不保存也不展示明文；更换密钥请到「模型提供方」。</span>
+            </div>
+            <div class="table-wrap">
+                <table class="table">
+                    <thead><tr><th>档案</th><th>协议</th><th>模型</th><th style="width:90px">默认</th></tr></thead>
+                    <tbody id="ai-profile-list"><tr><td colspan="4"><div class="empty">加载中...</div></td></tr></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+                </section>
+
+                <section class="aicfg-panel" data-panel="agent" role="tabpanel" hidden>
     <div class="card">
         <div class="card-header">
             <div>
@@ -142,6 +203,16 @@ export function render() {
                     <span class="track"></span>
                 </label>
                 <span class="muted" style="font-size:12.5px">Agent 总开关</span>
+            </div>
+        </div>
+        <div class="aicfg-narrow">
+            <div class="kt-notice kt-notice-warn aicfg-notice" data-notice="scope">
+                <span class="kt-notice-icon">!</span>
+                <span class="kt-notice-text"><strong>保存范围：</strong>Agent 能力与工具清单为全局配置，保存后对整个平台生效；用户端仅能自助开关 Agent，不能改能力边界。</span>
+            </div>
+            <div class="kt-notice kt-notice-danger aicfg-notice" data-notice="sensitive">
+                <span class="kt-notice-icon">!</span>
+                <span class="kt-notice-text"><strong>敏感设置：</strong>高危执行（本机 / 远程命令、数据源查询）即使开启仍经过黑白名单与只读校验并写入审计日志；生产环境建议保持关闭或「演练」。</span>
             </div>
         </div>
         <div class="grid-2" style="align-items:start">
@@ -247,12 +318,14 @@ export function render() {
             </div>
         </div>
     </div>
+                </section>
 
+                <section class="aicfg-panel" data-panel="roles" role="tabpanel" hidden>
     <div class="card">
         <div class="card-header">
             <div>
                 <div class="card-title">提示词角色</div>
-                <div class="card-desc">为 AI 工作台预置不同专业视角的系统提示词；内置角色可修改不可删除，自定义角色可增删</div>
+                <div class="card-desc">为 AI 工作台预置不同专业视角的系统提示词；内置角色可修改不可删除，自定义角色可增删（全局配置，仅影响回答风格不改变权限）</div>
             </div>
             <button class="btn btn-primary btn-sm" data-write id="ar-new">+ 新建角色</button>
         </div>
@@ -280,6 +353,10 @@ export function render() {
                 </div>
             </div>
         </div>
+    </div>
+                </section>
+            </div>
+        </div>
     </div>`;
 }
 
@@ -299,6 +376,25 @@ export async function mount(root) {
     let profiles = [];
     let editingId = null;          // 正在编辑的档案 id；null = 未保存的新档案
     let defaultProfileId = '';     // 全局默认档案 id
+
+    /* ---------------- 功能分区导航 ---------------- */
+
+    const nav = $('#aicfg-nav');
+    function showSection(id) {
+        if (!nav) return;
+        nav.querySelectorAll('.aicfg-nav-item').forEach(btn => {
+            const on = btn.dataset.section === id;
+            btn.classList.toggle('active', on);
+            btn.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
+        root.querySelectorAll('.aicfg-panel').forEach(panel => {
+            panel.hidden = panel.dataset.panel !== id;
+        });
+    }
+    if (nav) $('#aicfg-nav').addEventListener('click', e => {
+        const btn = e.target.closest('.aicfg-nav-item');
+        if (btn) showSection(btn.dataset.section);
+    });
 
     /* ---------------- 协议分段 ---------------- */
 
@@ -325,8 +421,9 @@ export async function mount(root) {
 
     function paintBadge() {
         if (!currentBadge) return;
-        const meta = PROTOCOL_META[protocol] || PROTOCOL_META.openai;
         const def = profiles.find(p => p.id === defaultProfileId);
+        // 徽标描述的是全局默认档案，不能用正在编辑档案的 protocol（两者常不一致）
+        const meta = PROTOCOL_META[(def && def.protocol) || protocol] || PROTOCOL_META.openai;
         currentBadge.style.display = '';
         currentBadge.textContent = def
             ? `默认：${def.name} · ${meta.label}`
@@ -352,6 +449,18 @@ export async function mount(root) {
         $('#ai-profile-activate').title = isDefault ? '该档案已是全局默认' : '设为全局默认：所有未单独切换档案的用户使用该模型';
         $('#ai-profile-delete').title = isDefault ? '默认档案不可删除，请先启用其它档案' : '删除该档案';
         paintBadge();
+    }
+
+    /** 模型清单：只读展示档案与默认态（不含密钥），编辑动作回到「模型提供方」 */
+    function paintProfileList() {
+        const body = $('#ai-profile-list');
+        if (!body) return;
+        body.innerHTML = profiles.length ? profiles.map(p => `<tr data-id="${esc(p.id)}">
+                <td><strong>${esc(p.name)}</strong><div class="muted" style="font-size:11px">${esc(p.id)}</div></td>
+                <td>${p.protocol === 'anthropic' ? 'Anthropic' : 'OpenAI 兼容'}</td>
+                <td class="mono">${esc(p.model)}</td>
+                <td>${p.id === defaultProfileId ? '<span class="badge blue">全局默认</span>' : '<button class="btn-link" data-pact="edit">编辑</button>'}</td>
+            </tr>`).join('') : '<tr><td colspan="4"><div class="empty">暂无档案，点「新建」创建</div></td></tr>';
     }
 
     function fillProfile(p) {
@@ -417,6 +526,10 @@ export async function mount(root) {
                 ? `新档案尚未保存 · 全局默认：${def.name}（${def.model}）`
                 : '尚无模型档案：填写后点「保存档案」，首个档案自动成为全局默认';
         }
+        const currentEl = $('#aicfg-current-text');
+        if (currentEl) currentEl.textContent = def
+            ? `当前默认：${def.name} · ${def.model} · ${(PROTOCOL_META[def.protocol] || PROTOCOL_META.openai).label}${def.hasKey ? ' · 密钥已配置（掩码）' : ' · 未配置密钥'}`
+            : '当前尚无全局默认档案：首个保存的档案自动成为默认';
     }
 
     /* ---------------- Agent 表单 ---------------- */
@@ -558,6 +671,7 @@ export async function mount(root) {
                 paintProtocol();
             }
             paintConfigStatus();
+            paintProfileList();
             if (agentCfg) paintAgent();
         } catch (err) {
             statusEl.textContent = '配置读取失败：' + err.message;
@@ -579,12 +693,13 @@ export async function mount(root) {
 
     /* ---------------- 事件绑定 ---------------- */
 
-    protocolSeg.addEventListener('click', e => {
+    $('#ai-protocol-seg').addEventListener('click', e => {
         const btn = e.target.closest('.ai-protocol-opt');
         if (btn) setProtocol(btn.dataset.protocol);
     });
     $('#ai-baseurl').addEventListener('input', paintProtocol);
 
+    // 选择档案只更新待编辑表单，不跳区：同页还要用「设为默认 / 删除」处理当前选中档案
     $('#ai-profile-select').addEventListener('change', e => {
         const id = e.target.value;
         if (id === '__new') { fillProfile(null); paintConfigStatus(); return; }
@@ -596,6 +711,7 @@ export async function mount(root) {
         if (!guardAdmin('新建模型档案')) return;
         fillProfile(null);
         paintConfigStatus();
+        showSection('provider');
         $('#ai-profile-name').focus();
     });
 
@@ -621,6 +737,17 @@ export async function mount(root) {
             await loadConfig();
             window.dispatchEvent(new CustomEvent('sgops:ai-profiles-changed'));
         } else toast((res && res.message) || '删除失败', 'danger');
+    });
+
+    $('#ai-profile-list').addEventListener('click', e => {
+        const btn = e.target.closest('[data-pact="edit"]');
+        if (!btn) return;
+        const id = btn.closest('tr').dataset.id;
+        const p = profiles.find(x => x.id === id);
+        if (!p) return;
+        fillProfile(p);
+        paintConfigStatus();
+        showSection('provider');
     });
 
     $('#ai-test').addEventListener('click', async () => {
@@ -668,6 +795,7 @@ export async function mount(root) {
                 const saved = profiles.find(p => p.id === (res.profile && res.profile.id));
                 fillProfile(saved || null);
                 paintConfigStatus();
+                paintProfileList();
                 window.dispatchEvent(new CustomEvent('sgops:ai-profiles-changed'));
             } else {
                 toast((res && res.message) || '保存失败', 'danger');
@@ -818,7 +946,9 @@ export async function mount(root) {
 
     // 非管理员（含只读角色）只可查看：锁掉全部表单控件，避免「能点能输但保存被拒」
     if (!canAdmin()) {
-        root.querySelectorAll('input, select, button').forEach(el => {
+        root.querySelectorAll('input, select, button, textarea').forEach(el => {
+            // 分区导航是只读视图的入口，不能被禁用，否则其余分区无法查看
+            if (el.classList.contains('aicfg-nav-item')) return;
             el.disabled = true;
             el.style.cursor = 'not-allowed';
         });

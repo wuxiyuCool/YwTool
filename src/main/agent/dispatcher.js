@@ -18,6 +18,8 @@ const attention = require('./attention');
 const reporter = require('./reporter');
 // P1：审批决策/四值/payload/审计/失效的唯一实现；本文件只做「工作台 presenter」
 const approval = require('./approval');
+// P3：会话事件日志（loopV2 关闭时所有路径与 P2 逐字一致）
+const session = require('../runtime/session');
 
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex');
 const ROUND_TIMEOUT_MS = 120 * 1000;   // 单轮心跳超时基准（丢失超 2× 判 failed）
@@ -103,10 +105,12 @@ function dispatch(t) {
     };
     // 恢复注记随新 assignment 送达 worker 上下文（只送一次）
     if (t.recoveryNote) {
-        t.dialog.push({ role: 'user', content: t.recoveryNote });
+        if (session.isEnabled()) session.append(t, { type: 'message', role: 'user', content: t.recoveryNote });
+        else t.dialog.push({ role: 'user', content: t.recoveryNote });
         t.recoveryNote = '';
     }
-    store.persist();   // stored work：先落盘后执行
+    store.persist();
+    store.flush();   // stored work：先落盘后执行（关键路径，不进 100ms 合并窗口）
     broadcast('ticket', { ticketId: t.id });
     runAssignment(t, slot).catch(() => {});
 }
@@ -161,7 +165,12 @@ async function runAssignment(t, slot) {
             brief = await assessment.briefTicket(t, slot);
             const directAnswer = !!(brief && brief.disposition === 'direct' && t.source === 'manual');
             if (brief && !directAnswer) {
-                t.dialog[0] = { role: 'user', content: assessment.briefDialogText(t) };
+                // P5：续派单带上轮终报的已验证结论，worker 无需重查已确认项
+                const parent = t.followUpOf ? store.find('aiTickets', t.followUpOf) : null;
+                const prev = ledger.latestReport(t) || (parent ? ledger.latestReport(parent) : null);
+                const briefText = assessment.briefDialogText(t, prev || null);
+                if (session.isEnabled()) session.append(t, { type: 'brief/replaced', content: briefText });
+                else t.dialog[0] = { role: 'user', content: briefText };
                 audit.write({ type: '操作', user: 'system', detail: `AI 派单研判生成任务书「${t.title}」：${brief.goal}`, result: 'success' });
             } else if (!brief) {
                 audit.write({ type: '操作', user: 'system', detail: `AI 派单研判未产出任务书（${t.briefError || '未知'}），worker 按原始指令执行「${t.title}」`, result: 'failed' });
@@ -178,7 +187,8 @@ async function runAssignment(t, slot) {
             slots.delete(t.assignment.slotId);
             t.assignment.active = false;
             ledger.pushReport(t, { status: 'ready', summary: `【路由直答】${brief.answer}`, evidence: brief.goal });
-            t.dialog.push({ role: 'assistant', content: brief.answer });
+            if (session.isEnabled()) session.append(t, { type: 'message', role: 'assistant', content: brief.answer });
+            else t.dialog.push({ role: 'assistant', content: brief.answer });
             audit.write({ type: '操作', user: 'system', detail: `AI 派单研判直答「${t.title}」（route 判定无需 worker 执行）：${brief.goal}`, result: 'success' });
             store.persist();
             broadcast('ticket', { ticketId: t.id });
@@ -296,7 +306,7 @@ async function runAssignment(t, slot) {
             e.aborted = true;
             throw e;
         }
-        out = await ai.chatAgent(t.dialog, {
+        out = await ai.chatAgent(session.dialogOf(t), {
             cfg: slot.cfg,
             user: 'agent-worker',
             // 执行节点绑定提示词角色（dispatch 时冻结）：仅替换基础 system 文案，权限边界不变
@@ -304,13 +314,26 @@ async function runAssignment(t, slot) {
             agent: agentOpts,
             scope: t.scope,
             signal: slot.controller.signal,
-            approve: cfg.execMode === 'approve' ? approve : null,
-            onStep,
-            // P1 上下文持久化：assistant/tool/系统提醒消息逐条回写工单 dialog（任务书钉住首条），
-            // 续派/重试/干预/网络重派带着完整执行历史，不再重复排查
+              approve: cfg.execMode === 'approve' ? approve : null,
+              // P3 D5：人工答复队列挂在工单上，worker 下一 turn 边界消费
+              steerTarget: session.isEnabled() ? t : null,
+              onStep,
+            // P1 上下文持久化：assistant/tool/系统提醒消息逐条进 events（任务书钉住首条），
+            // 续派/重试/干预/网络重派带着完整执行历史；P5 不再回写 dialog
             persist: m => {
-                t.dialog.push(m);
-                if (t.dialog.length > 120) t.dialog = [t.dialog[0], ...t.dialog.slice(-119)];
+                if (session.isEnabled()) {
+                    session.append(t, { type: 'message', ...m });
+                    // 先持久化调用批次再进入工具层；崩溃时宁可待核实，也不盲目重放。
+                    if (m.role === 'assistant' && m.tool_calls?.length) {
+                        store.persist();
+                        store.flush();
+                        return;
+                    }
+                }
+                else {
+                    t.dialog.push(m);
+                    if (t.dialog.length > 120) t.dialog = [t.dialog[0], ...t.dialog.slice(-119)];
+                }
                 store.persist();
             }
         });
@@ -382,7 +405,10 @@ async function runAssignment(t, slot) {
     } else {
         t.netRetries = 0;
         // worker 自然文本收尾入对话（重试/续派/重新提交可见）；终报由 report 节点对照任务书+轨迹独立研判
-        if (out.text) t.dialog.push({ role: 'assistant', content: out.text });
+        if (out.text) {
+        if (session.isEnabled()) session.append(t, { type: 'message', role: 'assistant', content: out.text });
+        else t.dialog.push({ role: 'assistant', content: out.text });
+    }
         const report = await reporter.finalize(t, out, slot);
         ledger.pushReport(t, report);
         if (report.status === 'dropped') {
@@ -442,6 +468,20 @@ function init() {
         t.assignment.active = false;
         if (t.status !== 'open') continue;   // 人工停止/已结束的保持原样
         ledger.pushReport(t, { status: 'blocked', summary: '应用重启导致执行中断' });
+        // P3 D6：V2 下先闭合未完成的 turn/step/tool（与 recoveryNote 并存，不替换）
+        if (session.isEnabled() && Array.isArray(t.events) && t.events.length) {
+            t.events = session.repairInterrupted(t.events);
+            const unknown = session.closePendingCalls(t);
+            if (unknown) {
+                t.pendingRun = false;
+                t.briefing = false;
+                const question = `重启前有 ${unknown} 个调用未收到结果。请先核对实际状态，再说明哪些已完成、哪些允许继续。`;
+                if (!ledger.openAttention(t.id).some(a => a.kind === 'question')) attention.addAttention(t, 'question', question);
+                audit.write({ type: '操作', user: 'system', detail: `AI 工单「${t.title}」重启后暂停自动派工：${question}`, result: 'failed' });
+                store.flush();
+                continue;
+            }
+        }
         const steps = (t.trace || []).slice(-20).map(s => `- 第${s.round}轮 ${s.name}：${s.summary}`).join('\n');
         t.recoveryNote = `【重启恢复注记】本工单上次执行被应用重启中断。已执行步骤记录：\n${steps || '（无工具执行记录）'}\n` +
             `继续处理前，必须先通过只读工具与审计日志核实上述动作是否已生效，再决定是否重复任何外部动作（防止重复执行命令）。`;

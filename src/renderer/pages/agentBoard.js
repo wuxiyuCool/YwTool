@@ -91,6 +91,7 @@ let unsub = null;
 let refreshTimer = null;
 let knownAttention = null;   // null = 首次加载（只登记不通知）
 let detailId = null;
+let detailVersion = 0;
 let followUpId = null;
 let editingCollectorId = null;
 let rootEl = null;
@@ -103,6 +104,18 @@ let rootClickHandler = null;   // 委托监听具名持有：#content 节点跨�
 export function render() {
     return `
     ${demoBanner(api.demoMode)}
+
+    <div class="ab-page page">
+    <header class="ab-head page-head">
+        <div class="page-head-titles">
+            <h2>Agent 工作台</h2>
+            <p>先处理人工待办，再查看派工进度和工单回写。</p>
+        </div>
+        <div class="page-head-actions">
+            <button class="btn btn-ghost btn-sm" id="ab-refresh">刷新</button>
+            <button class="btn btn-primary btn-sm" data-write data-module="ai" id="ab-create">+ 手动建单</button>
+        </div>
+    </header>
 
     <div class="card" id="ab-att-card">
         <div class="card-header">
@@ -120,10 +133,6 @@ export function render() {
             <div>
                 <div class="card-title">系统在做对的事吗？</div>
                 <div class="card-desc">路由模式 · worker 负载 · 收集器与候选 · 24h 活动（巡检异常进「日志审计 → 告警」）</div>
-            </div>
-            <div class="toolbar" style="margin:0">
-                <button class="btn btn-ghost btn-sm" id="ab-refresh">刷新</button>
-                <button class="btn btn-primary btn-sm" data-write data-module="ai" id="ab-create">+ 手动建单</button>
             </div>
         </div>
         <div id="ab-health"><div class="empty">加载中...</div></div>
@@ -178,7 +187,7 @@ export function render() {
             </div>
         </div>
         <div class="table-wrap" style="max-height:460px;overflow:auto">
-            <table class="table">
+            <table class="table kt-table" id="ab-tk-table">
                 <thead><tr><th>标题</th><th>来源</th><th>级别</th><th>阶段</th><th>轮次</th><th>执行档案</th><th>回写</th><th>创建</th><th style="width:230px">操作</th></tr></thead>
                 <tbody id="ab-tk-body">${loadingRow(9)}</tbody>
             </table>
@@ -293,9 +302,9 @@ export function render() {
     </div>
 
     <div class="modal-mask" id="ab-detail-modal">
-        <div class="modal" style="max-width:860px;width:92%">
-            <div class="modal-header"><h3 id="ab-detail-title">工单详情</h3><button class="modal-close" data-close>×</button></div>
-            <div class="modal-body" id="ab-detail-body" style="max-height:70vh;overflow:auto"></div>
+        <div class="modal" role="dialog" aria-labelledby="ab-detail-title" style="max-width:860px;width:100%">
+            <div class="modal-header"><h3 id="ab-detail-title">工单详情</h3><button class="modal-close" aria-label="关闭工单详情" data-close>×</button></div>
+            <div class="modal-body" id="ab-detail-body"></div>
             <div class="modal-footer" id="ab-detail-footer"></div>
         </div>
     </div>
@@ -321,6 +330,7 @@ export function render() {
                 <button class="btn btn-primary" id="ab-f-submit">续派并执行</button>
             </div>
         </div>
+    </div>
     </div>`;
 }
 
@@ -397,9 +407,18 @@ function paintAttention() {
         body.innerHTML = '<div class="empty">暂无待办 —— worker 受阻提问 / 高危审批 / 回写失败会出现在这里</div>';
         return;
     }
-    body.innerHTML = attention.map(a => {
+    // 人工待办按紧急度分层：高危审批 / 预算续跑 → 回写失败 → 提问答复。
+    // 不改动后端队列语义，只调整呈现顺序，让最需要立刻决策的排在最前。
+    const priority = { approval: 0, budget: 0, writeback_failed: 1, question: 2 };
+    const ordered = [...attention].sort((a, b) =>
+        (priority[a.kind] === undefined ? 9 : priority[a.kind]) - (priority[b.kind] === undefined ? 9 : priority[b.kind]) ||
+        String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+    body.innerHTML = `<div class="ab-att-order" role="note">
+        处理优先级：高危执行审批 / 预算续跑 → 回写失败 → 提问答复；越靠前越需要立刻决策
+    </div>` + ordered.map(a => {
         const t = tickets.find(x => x.id === a.ticketId);
         const kind = ATT_KIND[a.kind] || { label: a.kind, badge: 'gray' };
+        const rank = priority[a.kind] === undefined ? 9 : priority[a.kind];
         const args = a.args ? `<pre class="ab-args">${esc(JSON.stringify(a.args, null, 2).slice(0, 1200))}</pre>` : '';
         let actions;
         if (a.kind === 'approval') {
@@ -422,8 +441,9 @@ function paintAttention() {
                 </div>`;
         }
         return `
-        <div class="ab-att-item">
+        <div class="ab-att-item ${rank <= 1 ? 'ab-att-priority' : ''}" data-att-kind="${esc(a.kind)}" data-priority="${rank}">
             <div class="ab-att-head">
+                ${rank <= 1 ? '<span class="ab-att-flag">优先处理</span>' : ''}
                 <span class="badge ${kind.badge}">${esc(kind.label)}</span>
                 <strong>${esc(t ? t.title : a.ticketId)}</strong>
                 <span class="muted" style="font-size:11.5px">${esc(shortTime(a.createdAt))}</span>
@@ -470,11 +490,24 @@ function paintHealth() {
             <button class="btn btn-ghost btn-sm" data-tk-view="${esc(sl.ticketId)}">查看</button>
         </div>`).join('');
     const idle = Math.max(0, (s.capacity || 0) - (s.slots || []).length);
+    const busy = (s.slots || []).length;
+    // 统计卡片：把原来挤在两行文字里的计数拆成可扫读的状态块，沿用 kit 的 kt-stat。
+    const stat = (key, label, value, tone, sub) => `
+        <div class="kt-stat ab-stat" data-stat="${key}" data-tone="${tone || ''}">
+            <div class="kt-stat-label">${label}</div>
+            <div class="kt-stat-value" data-stat-value="${key}">${esc(String(value))}</div>
+            <div class="kt-stat-sub">${sub || ''}</div>
+        </div>`;
     el.innerHTML = `
     <div class="ab-health-top">
         ${modeBadge} ${execBadge}
-        <span class="muted" style="font-size:12px">工作槽 ${((s.slots || []).length)}/${s.capacity || 0}（另保留 1 个给人工建单）</span>
-        <span class="muted" style="font-size:12px;margin-left:auto">24h：接单 ${c.created || 0} · 待验收 ${c.ready || 0} · 受阻 ${c.blocked || 0} · 失败 ${c.failed || 0} · 结束 ${c.ended || 0} · 待研判候选 ${s.triggersPending || 0}</span>
+        <span class="muted" style="font-size:12px">工作槽 ${busy}/${s.capacity || 0}（另保留 1 个给人工建单）</span>
+    </div>
+    <div class="ab-stats kt-stats">
+        ${stat('attention', '人工待办', attention.length, attention.length ? 'warn' : '', '审批 / 提问 / 回写失败')}
+        ${stat('slots-busy', '工作槽占用', `${busy}/${s.capacity || 0}`, busy ? 'accent' : '', `待研判候选 ${esc(String(s.triggersPending || 0))}`)}
+        ${stat('created24h', '24h 接单', c.created || 0, '', `已结束 <span data-stat-value="ended24h">${esc(String(c.ended || 0))}</span>`)}
+        ${stat('ready24h', '24h 待验收', c.ready || 0, '', `受阻 ${esc(String(c.blocked || 0))} · 失败 ${esc(String(c.failed || 0))}`)}
     </div>
     <div class="ab-slot-row">
         ${slots || ''}
@@ -568,8 +601,11 @@ function paintTickets() {
         : '';
     const list = tickets;
     if (!list.length) { body.innerHTML = emptyRow(9, '暂无工单：自动接单、对话接单或手动建单后出现在这里'); return; }
-    body.innerHTML = list.map(t => `<tr>
-        <td><strong>${esc(t.title)}</strong>${t.manual ? ' <span class="badge purple">人工</span>' : ''}${(t.round || 1) > 1 ? ` <span class="badge blue">第${t.round}轮</span>` : ''}</td>
+    body.innerHTML = list.map(t => `<tr data-ticket-id="${esc(t.id)}" data-stage="${esc(t.stage)}">
+        <td>
+            <div class="kt-cell-main"><strong>${esc(t.title)}</strong>${t.manual ? ' <span class="badge purple">人工</span>' : ''}${(t.round || 1) > 1 ? ` <span class="badge blue">第${t.round}轮</span>` : ''}</div>
+            <div class="kt-cell-sub">${esc(shortTime(t.createdAt))}${t.externalId ? ` · <span class="mono">${esc(t.externalId)}</span>` : ''}</div>
+        </td>
         <td class="muted" style="font-size:11.5px">${esc(SOURCE_LABEL[t.source] || t.source)}${t.followUpOf ? ` <button class="btn btn-ghost btn-sm" style="padding:0 4px;font-size:11px" data-tk-view="${esc(t.followUpOf)}">↑ 上一轮</button>` : ''}${t.externalId ? `<div class="mono" style="font-size:11px">${esc(t.externalId)}</div>` : ''}</td>
         <td>${badge(SEVERITY, t.severity)}</td>
         <td>${badge(STAGES, t.stage)}</td>
@@ -594,7 +630,12 @@ const scopeText = scope => {
 };
 
 function detailHtml(t) {
-    const sec = (title, inner) => `<div class="ab-detail-sec"><div class="ab-detail-sec-title">${title}</div>${inner}</div>`;
+    let secSeq = 0;
+    const sec = (title, inner, key) => {
+        const k = key || `sec-${++secSeq}`;
+        return `<section class="ab-detail-sec kt-section" data-sec="${esc(k)}">
+            <div class="ab-detail-sec-title kt-section-title">${title}</div>${inner}</section>`;
+    };
     const trigger = triggers.find(x => x.id === t.triggerId);
     const children = tickets.filter(x => x.followUpOf === t.id);
     const parentTitle = id => { const p = tickets.find(x => x.id === id); return p ? p.title : id; };
@@ -646,32 +687,34 @@ function detailHtml(t) {
     ${sec('范围与预算（接单时冻结，扩权 = 新工单）', `
         <div class="ab-kv"><span>操作范围</span><div>${esc(scopeText(t.scope))}</div></div>
         <div class="ab-kv"><span>预算</span><div>已用 ${t.roundsUsed || 0}/${(t.budget || {}).maxRounds || '-'} 轮 · 时限 ${(t.budget || {}).maxMinutes || '-'} 分钟${t.interventions ? ` · 人工干预 ${t.interventions} 次（每次 +10 轮）` : ''}</div></div>
-        <div class="ab-kv"><span>执行档案</span><div>${esc(profileNameOf(t))}${a ? ` · slot ${esc(a.slotId)} · 启动 ${fmtTs(a.startedAt)}${a.active ? '' : '（已结束）'}` : ' · 尚未派工'}</div></div>`)}
+        <div class="ab-kv"><span>执行档案</span><div>${esc(profileNameOf(t))}${a ? ` · slot ${esc(a.slotId)} · 启动 ${fmtTs(a.startedAt)}${a.active ? '' : '（已结束）'}` : ' · 尚未派工'}</div></div>`, 'scope')}
     ${wb.status !== 'none' ? sec('外部工单回写', `
         <div class="ab-kv"><span>状态</span><div>${badge(WB_STATUS, wb.status)}${wb.ticketNo ? ` 外部工单号 <strong class="mono">${esc(wb.ticketNo)}</strong>` : ''}${wb.ticketId ? ` · id ${esc(wb.ticketId)}` : ''} · 尝试 ${wb.attempts || 0} 次</div></div>
-        ${wb.lastError ? `<div class="alert danger" style="margin-top:6px"><span>${esc(wb.lastError)}</span></div>` : ''}`) : ''}
+        ${wb.lastError ? `<div class="alert danger" style="margin-top:6px"><span>${esc(wb.lastError)}</span></div>` : ''}`, 'writeback') : ''}
     ${t.assessment ? sec('接单研判（只读评估，不构成额外授权）', `
         <div class="ab-kv"><span>结论</span><div>${t.assessment.accept ? '<span class="badge green">接单</span>' : '<span class="badge gray">不接单</span>'} ${esc(t.assessment.reason || '')}</div></div>
-        ${t.assessment.suggestedScope ? `<div class="ab-kv"><span>建议范围</span><div class="mono" style="font-size:11.5px">${esc(JSON.stringify(t.assessment.suggestedScope))}</div></div>` : ''}`) : ''}
+        ${t.assessment.suggestedScope ? `<div class="ab-kv"><span>建议范围</span><div class="mono" style="font-size:11.5px">${esc(JSON.stringify(t.assessment.suggestedScope))}</div></div>` : ''}`, 'assessment') : ''}
     ${t.brief ? sec('派单任务书（路由研判 · 主 agent → worker）', `
         <div class="ab-kv"><span>总目标</span><div><strong>${esc(t.brief.goal || '')}</strong></div></div>
         ${(t.brief.plan || []).length ? `<div class="ab-kv"><span>执行步骤</span><div><ol style="margin:0;padding-left:18px">${t.brief.plan.map(s => `<li style="font-size:12.5px;margin:2px 0">${esc(s)}</li>`).join('')}</ol></div></div>` : ''}
         ${t.brief.focus ? `<div class="ab-kv"><span>排查重点</span><div>${esc(t.brief.focus)}</div></div>` : ''}
         ${t.brief.acceptance ? `<div class="ab-kv"><span>完成标准</span><div>${esc(t.brief.acceptance)}</div></div>` : ''}
-        <div class="muted" style="font-size:11px;margin-top:4px">生成于 ${esc(shortTime(t.brief.at))} · 已作为 worker 首条派工指令注入上下文</div>`)
-        : t.briefError ? sec('派单任务书', `<div class="alert warn"><span>研判未产出任务书：${esc(t.briefError)}（worker 按原始工单指令执行，不影响派工）</span></div>`) : ''}
+        <div class="muted" style="font-size:11px;margin-top:4px">生成于 ${esc(shortTime(t.brief.at))} · 已作为 worker 首条派工指令注入上下文</div>`, 'brief')
+        : t.briefError ? sec('派单任务书', `<div class="alert warn"><span>研判未产出任务书：${esc(t.briefError)}（worker 按原始工单指令执行，不影响派工）</span></div>`, 'brief') : ''}
     ${t.followUpOf || children.length ? sec('续派链（结论承接，范围继承冻结）', `
         ${t.followUpOf ? `<div class="ab-kv"><span>上一轮</span><div><button class="btn btn-ghost btn-sm" data-tk-view="${esc(t.followUpOf)}">${esc(parentTitle(t.followUpOf))}</button> <span class="muted" style="font-size:11.5px">本轮目标与上轮结论已合并注入 worker</span></div></div>` : ''}
-        ${children.map(c => `<div class="ab-kv"><span>第${c.round || '?'}轮</span><div><button class="btn btn-ghost btn-sm" data-tk-view="${esc(c.id)}">${esc(c.title)}</button> ${badge(STAGES, c.stage)}</div></div>`).join('')}`) : ''}
-    ${trigger ? sec('触发候选原文（不可信外部数据）', `<pre class="ab-args">${esc(JSON.stringify(trigger.payload, null, 2).slice(0, 3000))}</pre>`) : ''}
-    ${sec(`报告序列（${(t.reports || []).length}）`, reports)}
-    ${sec(`工具轨迹（${(t.trace || []).length}）`, trace)}
-    ${sec(`上下文对话（${(t.dialog || []).length}）`, `<div class="ab-dialog-list">${dialog}</div>`)}`;
+        ${children.map(c => `<div class="ab-kv"><span>第${c.round || '?'}轮</span><div><button class="btn btn-ghost btn-sm" data-tk-view="${esc(c.id)}">${esc(c.title)}</button> ${badge(STAGES, c.stage)}</div></div>`).join('')}`, 'chain') : ''}
+    ${trigger ? sec('触发候选原文（不可信外部数据）', `<pre class="ab-args">${esc(JSON.stringify(trigger.payload, null, 2).slice(0, 3000))}</pre>`, 'trigger') : ''}
+    ${sec(`报告序列（${(t.reports || []).length}）`, reports, 'reports')}
+    ${sec(`工具轨迹（${(t.trace || []).length}）`, trace, 'trace')}
+    ${sec(`上下文对话（${(t.dialog || []).length}）`, `<div class="ab-dialog-list">${dialog}</div>`, 'dialog')}`;
 }
 
 async function paintDetail(id) {
+    const version = ++detailVersion;
     try {
         const res = await api.ai.tickets.get(id);
+        if (version !== detailVersion || detailId !== id) return;
         if (!res || !res.ok || !res.ticket) {
             detailId = null;
             rootEl.querySelector('#ab-detail-modal').classList.remove('open');
@@ -691,12 +734,17 @@ async function paintDetail(id) {
         rootEl.querySelector('#ab-detail-footer').innerHTML =
             `<span class="muted" style="font-size:12px;margin-right:auto">${esc(t.id)}</span>` + ticketActions(t);
     } catch (err) {
+        if (version !== detailVersion || detailId !== id) return;
+        const body = rootEl.querySelector('#ab-detail-body');
+        if (!body.querySelector('.ab-detail-meta')) body.textContent = '加载失败，请关闭后重试。';
         toast('工单详情加载失败：' + err.message, 'danger');
     }
 }
 
 function openDetail(id) {
     detailId = id;
+    rootEl.querySelector('#ab-detail-title').textContent = '工单详情';
+    rootEl.querySelector('#ab-detail-footer').innerHTML = '';
     rootEl.querySelector('#ab-detail-modal').classList.add('open');
     rootEl.querySelector('#ab-detail-body').innerHTML = '<div class="empty">加载中...</div>';
     paintDetail(id);
@@ -1139,4 +1187,13 @@ export async function mount(root) {
 
     applyReadonly(root);
     await refresh();
+
+    // 返回清理函数：router 在切页时调用，避免轮询定时器与推送订阅泄漏
+    return () => {
+        detailId = null;
+        clearTimeout(refreshTimer);
+        clearTimeout(tkKwTimer);
+        if (unsub) { unsub(); unsub = null; }
+        if (rootClickHandler) { root.removeEventListener('click', rootClickHandler); rootClickHandler = null; }
+    };
 }

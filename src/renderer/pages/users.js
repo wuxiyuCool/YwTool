@@ -1,439 +1,215 @@
-/**
- * 系统运维 · 用户与权限
- * 数据流：system:users:list|save|delete（账号）
- *        system:modules:list · system:perms:get|save|reset（角色矩阵 + 用户覆写）
- */
 import { api, demoMode } from '../api.js';
-import { esc, toast, demoBanner, emptyRow, loadingRow, applyReadonly, guardAdmin } from '../ui.js';
+import { toast, demoBanner, guardAdmin } from '../ui.js';
+import { createScope, resource, esc, tag, status, table, segmented, form, drawer, confirm } from '../kit/index.js';
 
-let users = [];
-let moduleMeta = null;
-let perms = null;
-let editingUser = null;
-/** 用户弹窗中正在编辑的模块权限矩阵（null 表示跟随角色） */
-let draftMatrix = null;
-/** 当前编辑的角色 */
-let activeRole = '运维员';
-/** 角色矩阵的可编辑副本 */
-let draftRoles = {};
+const ADMIN = '系统管理员';
+const DEFAULT_ROLE = '运维员';
+const ROLES = [DEFAULT_ROLE, '审计员', ADMIN];
+const LEVEL = { viewer: '只读', operator: '可操作', admin: '可管理' };
 
-const ROLE_BADGE = { '系统管理员': 'purple', '运维员': 'blue', '审计员': 'gray' };
-const LEVEL_LABEL = { viewer: '只读', operator: '可操作', admin: '可管理' };
-
-function userRow(u) {
-    const override = u.modulePermOverride
-        ? '<span class="badge amber" title="该用户拥有独立于角色的模块权限">自定义</span>'
-        : '<span class="muted" style="font-size:11.5px">跟随角色</span>';
-    const visible = (u.visibleModules || []).length;
-    return `
-    <tr data-id="${esc(u.id)}">
-        <td><strong>${esc(u.username)}</strong></td>
-        <td><span class="badge ${ROLE_BADGE[u.role] || 'gray'}">${esc(u.role)}</span></td>
-        <td>${u.enabled ? '<span class="badge green">正常</span>' : '<span class="badge gray">已停用</span>'}</td>
-        <td>${override} <span class="muted" style="font-size:11.5px">${visible} 个模块</span></td>
-        <td class="muted">${esc(u.lastLoginAt || '-')}</td>
-        <td>
-            <button class="btn-link" data-act="perms" data-write>权限</button>
-            <button class="btn-link" data-act="toggle" data-write>${u.enabled ? '停用' : '启用'}</button>
-            <button class="btn-link danger" data-act="delete" data-write>删除</button>
-        </td>
-    </tr>`;
+function matrixHtml(meta, matrix, group, locked) {
+    return `<div class="table-wrap"><table class="table perm-table">
+        <thead><tr><th scope="col">功能模块</th><th scope="col">权限等级</th></tr></thead>
+        <tbody>${meta.domains.map(d => {
+            const modules = meta.modules.filter(m => m.domain === d.id);
+            if (!modules.length) return '';
+            return `<tr class="perm-domain"><td colspan="2">${esc(d.label)} <span class="muted">${esc(d.desc)}</span></td></tr>${modules.map(m => {
+                const values = locked && matrix[m.id] === 'admin' ? ['admin'] : ['', ...meta.levels.filter(l => m.caps.includes(l))];
+                return `<tr data-module="${esc(m.id)}"><th scope="row"><div class="perm-mod-name">${esc(m.label)}</div><small class="muted">${esc(m.desc)}</small></th>
+                    <td><div class="perm-options" role="group" aria-label="${esc(m.label)}的权限等级">${values.map(v => {
+                        const selected = v === (matrix[m.id] || '');
+                        const label = LEVEL[v] || '不可见';
+                        return `<label class="perm-opt${selected ? ' active' : ''}"><input type="radio" name="${group}-${esc(m.id)}" value="${esc(v)}"${selected ? ' checked' : ''}${locked ? ' disabled' : ''}><span>${esc(label)}</span></label>`;
+                    }).join('')}</div></td></tr>`;
+            }).join('')}`;
+        }).join('')}</tbody></table></div>`;
 }
 
-/**
- * 权限矩阵编辑器（按域分组 × 模块行）
- * @param {string} role 当前编辑的角色
- * @param {Object} matrix 模块 id → 等级
- * @param {boolean} readonly 只读展示（系统管理员行）
- */
-function matrixEditor(role, matrix, readonly) {
-    if (!moduleMeta) return '<div class="empty">模块清单加载中...</div>';
-    const levels = moduleMeta.levels;
-
-    const domains = moduleMeta.domains.map(d => {
-        const mods = moduleMeta.modules.filter(m => m.domain === d.id);
-        if (!mods.length) return '';
-        const rows = mods.map(m => {
-            const current = matrix[m.id] || null;
-            const options = [{ v: '', label: '不可见' }]
-                .concat(levels.filter(lv => m.caps.includes(lv)).map(lv => ({ v: lv, label: LEVEL_LABEL[lv] })));
-            return `
-            <tr data-module="${esc(m.id)}">
-                <td>
-                    <div class="perm-mod-name">${esc(m.label)}</div>
-                    <div class="muted" style="font-size:11.5px">${esc(m.desc)}</div>
-                </td>
-                <td>
-                    <div class="perm-options">
-                        ${options.map(o => `<label class="perm-opt ${current === (o.v || null) ? 'active' : ''}" data-value="${esc(o.v)}">
-                            <input type="radio" name="perm_${esc(role)}_${esc(m.id)}" value="${esc(o.v)}" ${current === (o.v || null) ? 'checked' : ''} ${readonly ? 'disabled' : ''}>
-                            <span>${esc(o.label)}</span>
-                        </label>`).join('')}
-                    </div>
-                </td>
-            </tr>`;
-        }).join('');
-        return `<tr class="perm-domain"><td colspan="2">${esc(d.label)}<span class="muted"> · ${esc(d.desc)}</span></td></tr>${rows}`;
-    }).join('');
-
-    return `
-    <table class="table perm-table">
-        <thead><tr><th style="width:42%">功能模块</th><th>权限等级</th></tr></thead>
-        <tbody>${domains}</tbody>
-    </table>`;
+function readMatrixChange(event, matrix) {
+    const input = event.target.closest('input[type="radio"]');
+    const row = input?.closest('[data-module]');
+    if (!matrix || !row || input.disabled || !input.checked) return false;
+    matrix[row.dataset.module] = input.value || null;
+    row.querySelectorAll('.perm-opt').forEach(label => label.classList.toggle('active', label.contains(input)));
+    return true;
 }
 
 export function render() {
-    return `
-    ${demoBanner(demoMode)}
-    <div class="card">
-        <div class="card-header">
-            <div>
-                <div class="card-title">用户与角色</div>
-                <div class="card-desc">账号、角色与模块权限；「权限」按钮可单独覆写某账号的可见模块</div>
+    return `${demoBanner(demoMode)}<div class="page">
+        <header class="page-head"><div class="page-head-titles"><h2>用户与权限</h2><p>管理账号、角色默认权限与个人覆写。</p></div><div class="page-head-actions" data-user-head></div></header>
+        <div data-user-grid></div>
+        <section class="kt-card">
+            <header class="kt-card-head"><div><h3 class="kt-card-title">角色默认权限</h3><p class="kt-card-desc">系统管理员固定拥有全部模块权限。</p></div></header>
+            <div class="kt-card-body">
+                <div class="kt-toolbar"><div class="kt-toolbar-left" data-role-selector></div><div class="kt-toolbar-right">
+                    <label class="check-item"><input type="checkbox" data-enabled disabled>启用自定义权限</label>
+                </div></div>
+                <div data-role-matrix></div>
+                <div class="kt-toolbar"><div class="kt-toolbar-left" data-role-summary aria-live="polite"></div><div class="kt-toolbar-right" data-role-actions></div></div>
+                <details><summary>权限等级与生效规则</summary><p class="muted">不可见：隐藏对应界面，接口拒绝访问。只读：可查看。可操作：可执行日常运维动作。可管理：可执行模块允许的管理动作。</p><p class="muted">关闭自定义权限时按内置默认权限执行。保存权限后，受影响的会话需要重新登录。</p></details>
             </div>
-            <button class="btn btn-primary btn-sm" data-write id="btn-add-user">+ 添加用户</button>
-        </div>
-        <div class="table-wrap">
-            <table class="table">
-                <thead><tr><th>用户</th><th>角色</th><th>状态</th><th>模块权限</th><th>最近登录</th><th>操作</th></tr></thead>
-                <tbody id="user-tbody">${loadingRow(6)}</tbody>
-            </table>
-        </div>
-    </div>
-
-    <div class="card">
-        <div class="card-header">
-            <div>
-                <div class="card-title">界面与功能权限</div>
-                <div class="card-desc">按角色配置各模块的可见与可操作范围；系统管理员恒为全部权限</div>
-            </div>
-            <div class="toolbar" style="margin:0">
-                <label class="switch" title="关闭后所有账号按内置默认权限执行">
-                    <input type="checkbox" id="perm-enabled">
-                    <span class="track"></span>
-                </label>
-                <span class="muted" style="font-size:12.5px">权限总开关</span>
-                <button class="btn btn-ghost btn-sm" id="btn-perm-reset-users" data-write>清空用户覆写</button>
-                <button class="btn btn-ghost btn-sm" id="btn-perm-reset" data-write>恢复默认</button>
-            </div>
-        </div>
-        <div class="tabs" id="perm-tabs"></div>
-        <div id="perm-editor"><div class="empty">权限矩阵加载中...</div></div>
-        <div class="toolbar" style="margin-top:16px;justify-content:flex-end">
-            <span class="muted" id="perm-summary" style="font-size:12.5px;margin-right:auto"></span>
-            <button class="btn btn-primary" data-write id="perm-save">保存权限</button>
-        </div>
-    </div>
-
-    <div class="card">
-        <div class="card-header">
-            <div>
-                <div class="card-title">权限说明</div>
-                <div class="card-desc">三层校验：角色能力 → 模块可见性 → 模块内等级</div>
-            </div>
-        </div>
-        <div class="perm-legend">
-            <div class="perm-legend-item"><span class="badge gray">不可见</span><span>左侧菜单不展示，对应接口直接拒绝</span></div>
-            <div class="perm-legend-item"><span class="badge blue">只读</span><span>可查看数据与列表，写操作被拦截</span></div>
-            <div class="perm-legend-item"><span class="badge blue">可操作</span><span>可执行日常运维动作（执行命令、跑脚本等）</span></div>
-            <div class="perm-legend-item"><span class="badge purple">可管理</span><span>额外开放删除、启停、密钥查看等管理动作</span></div>
-        </div>
-        <div class="alert info" style="margin-top:14px;margin-bottom:0">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-            <span>权限变更保存后，其它已登录会话立即失效，需要重新登录才会应用新权限。</span>
-        </div>
-    </div>
-
-    <div class="modal-mask" id="user-modal">
-        <div class="modal" style="width:560px">
-            <div class="modal-header">
-                <h3 id="user-modal-title">添加用户</h3>
-                <button class="modal-close" data-close>×</button>
-            </div>
-            <div class="modal-body">
-                <div class="form-row">
-                    <div class="form-item">
-                        <label>用户名</label>
-                        <input class="input" id="u-name" placeholder="ops03">
-                    </div>
-                    <div class="form-item">
-                        <label>角色</label>
-                        <select class="select" id="u-role" style="width:100%">
-                            <option>运维员</option>
-                            <option>系统管理员</option>
-                            <option>审计员</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="form-item">
-                    <label>初始密码</label>
-                    <input class="input" id="u-password" type="text" placeholder="留空则使用 Init@123456">
-                    <div class="form-hint">新增用户默认要求首次登录修改口令</div>
-                </div>
-                <div class="form-item">
-                    <label>模块权限来源</label>
-                    <div style="display:flex;align-items:center;gap:10px">
-                        <label class="switch">
-                            <input type="checkbox" id="u-override">
-                            <span class="track"></span>
-                        </label>
-                        <span class="muted" style="font-size:12.5px">为该账号单独配置模块权限（否则继承角色）</span>
-                    </div>
-                </div>
-                <div id="u-matrix-wrap" style="display:none">
-                    <div class="perm-scroll" id="u-matrix"></div>
-                </div>
-            </div>
-            <div class="modal-footer">
-                <button class="btn btn-ghost" data-close>取消</button>
-                <button class="btn btn-primary" id="user-save">保存</button>
-            </div>
-        </div>
+        </section>
     </div>`;
 }
 
-export async function mount(root) {
-    const userTbody = root.querySelector('#user-tbody');
-    const userModal = root.querySelector('#user-modal');
-    const permEditor = root.querySelector('#perm-editor');
-    const permTabs = root.querySelector('#perm-tabs');
-
-    const loadUsers = async () => {
-        try {
-            users = await api.system.users.list();
-            userTbody.innerHTML = users.length ? users.map(userRow).join('') : emptyRow(6, '暂无用户');
-        } catch (err) {
-            userTbody.innerHTML = emptyRow(6, '用户加载失败：' + err.message);
-        }
+export function mount(root) {
+    const scope = createScope();
+    const live = () => !scope.isDisposed();
+    const system = api.system;
+    const accounts = resource(() => system.users.list());
+    const permissions = resource(() => Promise.all([system.modules(), system.perms.get()]));
+    const by = sel => root.querySelector(`[data-${sel}]`);
+    const matrixHost = by('role-matrix'), switchEl = by('enabled');
+    const panel = drawer({ width: 720, onClose: () => panel.clear() });
+    let activeRole = DEFAULT_ROLE, drafts = {}, roleTabs = null, roleBusy = false, userBusy = false, editing = 0;
+    const report = (text, tone) => { if (live()) toast(text, tone); };
+    const reload = () => { if (live()) return Promise.all([accounts.load(), permissions.load()]); };
+    const requireOk = (result, message) => { if (!result?.ok) throw new Error(result?.message || message); };
+    const summary = () => {
+        const matrix = drafts[activeRole] || {};
+        by('role-summary').textContent = `${activeRole}：已授权 ${Object.values(matrix).filter(Boolean).length} / ${permissions.data?.[0].modules.length || 0} 个模块`;
     };
-
-    /* ---------------- 权限矩阵 ---------------- */
-
-    const paintTabs = () => {
-        permTabs.innerHTML = Object.keys(draftRoles).map(r =>
-            `<div class="tab ${r === activeRole ? 'active' : ''}" data-role="${esc(r)}">
-                ${esc(r)}${r === '系统管理员' ? '<span class="tab-note">全权限</span>' : ''}
-            </div>`).join('');
+    const paintRole = () => {
+        matrixHost.innerHTML = matrixHtml(permissions.data[0], drafts[activeRole] || {}, 'role', activeRole === ADMIN);
+        summary();
     };
-
-    const paintSummaryOnly = () => {
-        const matrix = draftRoles[activeRole] || {};
-        const granted = Object.entries(matrix).filter(([, v]) => v).length;
-        const total = (moduleMeta && moduleMeta.modules.length) || 0;
-        root.querySelector('#perm-summary').textContent =
-            `「${activeRole}」已授权 ${granted} / ${total} 个模块`;
-    };
-
-    const paintMatrix = () => {
-        const matrix = draftRoles[activeRole] || {};
-        const readonly = activeRole === '系统管理员';
-        permEditor.innerHTML = matrixEditor(activeRole, matrix, readonly);
-        paintSummaryOnly();
-        if (readonly) {
-            permEditor.querySelectorAll('input').forEach(i => { i.disabled = true; });
-        }
-        permEditor.querySelectorAll('.perm-opt').forEach(opt => {
-            opt.addEventListener('click', () => {
-                if (readonly) return;
-                const tr = opt.closest('tr[data-module]');
-                if (!tr) return;
-                const value = opt.dataset.value || null;
-                draftRoles[activeRole][tr.dataset.module] = value;
-                tr.querySelectorAll('.perm-opt').forEach(o =>
-                    o.classList.toggle('active', o === opt));
-                const input = opt.querySelector('input');
-                if (input) input.checked = true;
-                paintSummaryOnly();
-            });
-        });
-    };
-
-    const loadPerms = async () => {
-        try {
-            perms = await api.system.perms.get();
-        } catch (err) {
-            perms = null;
-        }
-        if (!moduleMeta) {
-            try { moduleMeta = await api.system.modules(); } catch (err) { moduleMeta = null; }
-        }
-        if (!moduleMeta) {
-            permEditor.innerHTML = `<div class="empty">模块清单加载失败</div>`;
+    const configureRoles = () => {
+        roleTabs?.el.remove(); roleTabs = null;
+        by('role-summary').textContent = '';
+        switchEl.disabled = true;
+        const [meta, perms] = permissions.data || [];
+        const ready = !permissions.loading && !permissions.error && !!meta?.roleDefaults && !!perms;
+        by('role-actions').querySelectorAll('button').forEach(b => { b.disabled = !ready || roleBusy; });
+        if (!ready) {
+            matrixHost.innerHTML = permissions.loading ? '<p class="kt-state">正在读取权限配置…</p>'
+                : '<div class="kt-state kt-state-error">无法读取权限配置。<button type="button" class="btn btn-ghost" data-retry>重试</button></div>';
             return;
         }
-        draftRoles = {};
-        Object.keys(moduleMeta.roleDefaults || {}).forEach(role => {
-            draftRoles[role] = { ...(perms && perms.roles && perms.roles[role] ? perms.roles[role] : moduleMeta.roleDefaults[role]) };
-        });
-        root.querySelector('#perm-enabled').checked = !perms || perms.modulePermEnabled !== false;
-        paintTabs();
-        paintMatrix();
+        drafts = Object.fromEntries(Object.entries(meta.roleDefaults).map(([role, values]) => [role, { ...(role === ADMIN ? values : perms.roles?.[role] || values) }]));
+        if (!drafts[activeRole]) activeRole = Object.keys(drafts)[0];
+        switchEl.disabled = false;
+        switchEl.checked = perms.modulePermEnabled !== false;
+        roleTabs = segmented(by('role-selector'), { options: Object.keys(drafts).map(value => ({ value, label: value })), value: activeRole, onChange: v => { activeRole = v; paintRole(); } });
+        paintRole();
     };
-
-    permTabs.addEventListener('click', e => {
-        const tab = e.target.closest('.tab');
-        if (!tab) return;
-        activeRole = tab.dataset.role;
-        paintTabs();
-        paintMatrix();
-    });
-
-    root.querySelector('#perm-save').addEventListener('click', async () => {
-        if (!guardAdmin('保存模块权限')) return;
-        const enabled = root.querySelector('#perm-enabled').checked;
-        const roles = Object.keys(draftRoles).filter(r => r !== '系统管理员');
-        for (const role of roles) {
-            const res = await api.system.perms.save({ role, matrix: draftRoles[role], modulePermEnabled: enabled });
-            if (!res || !res.ok) {
-                toast((res && res.message) || `「${role}」权限保存失败`, 'danger');
-                return;
-            }
+    const writeRoles = async (label, run) => {
+        if (roleBusy || switchEl.disabled || !live() || !guardAdmin(label)) return;
+        roleBusy = true;
+        const buttons = [...by('role-actions').querySelectorAll('button')];
+        buttons.forEach(b => { b.disabled = true; });
+        try { await run(); } catch (e) { report(e.message || '权限操作失败', 'danger'); }
+        finally {
+            roleBusy = false;
+            if (live() && !switchEl.disabled) buttons.forEach(b => { b.disabled = false; });
         }
-        await api.system.perms.save({ modulePermEnabled: enabled });
-        toast('模块权限已保存，其它会话需重新登录生效', 'success');
-        await loadPerms();
-    });
-
-    root.querySelector('#perm-enabled').addEventListener('change', e => {
-        if (!guardAdmin('切换权限总开关')) { e.target.checked = !e.target.checked; return; }
-    });
-
-    root.querySelector('#btn-perm-reset').addEventListener('click', async () => {
-        if (!guardAdmin('恢复默认权限')) return;
-        if (!confirm('将「运维员 / 审计员」的模块权限恢复为系统内置默认值？')) return;
-        const res = await api.system.perms.reset({});
-        toast(res && res.ok ? '已恢复默认权限' : '操作失败', res && res.ok ? 'success' : 'danger');
-        await loadPerms();
-    });
-
-    root.querySelector('#btn-perm-reset-users').addEventListener('click', async () => {
-        if (!guardAdmin('清空用户覆写')) return;
-        if (!confirm('清空所有账号的独立模块权限，统一回归角色权限？')) return;
-        const res = await api.system.perms.reset({ scope: 'users' });
-        toast(res && res.ok ? '已清空用户级覆写' : '操作失败', res && res.ok ? 'success' : 'danger');
-        await Promise.all([loadUsers(), loadPerms()]);
-    });
-
-    /* ---------------- 用户弹窗 ---------------- */
-
-    const paintUserMatrix = () => {
-        if (!moduleMeta) return;
-        const role = root.querySelector('#u-role').value;
-        const base = draftMatrix
-            || (perms && perms.roles && perms.roles[role])
-            || (moduleMeta.roleDefaults || {})[role]
-            || {};
-        draftMatrix = { ...base };
-        root.querySelector('#u-matrix').innerHTML = matrixEditor(`user_${role}`, draftMatrix, false);
-        root.querySelector('#u-matrix').querySelectorAll('.perm-opt').forEach(opt => {
-            opt.addEventListener('click', () => {
-                const tr = opt.closest('tr[data-module]');
-                if (!tr) return;
-                draftMatrix[tr.dataset.module] = opt.dataset.value || null;
-                tr.querySelectorAll('.perm-opt').forEach(o => o.classList.toggle('active', o === opt));
-                const input = opt.querySelector('input');
-                if (input) input.checked = true;
-            });
-        });
     };
-
-    const openUserModal = (user) => {
-        editingUser = user || null;
-        draftMatrix = null;
-        root.querySelector('#user-modal-title').textContent = user ? `编辑用户 · ${user.username}` : '添加用户';
-        root.querySelector('#u-name').value = user ? user.username : '';
-        root.querySelector('#u-name').disabled = !!user;
-        root.querySelector('#u-role').value = user ? user.role : '运维员';
-        root.querySelector('#u-password').value = '';
-        root.querySelector('#u-password').placeholder = user ? '留空表示不修改' : '留空则使用 Init@123456';
-
-        const override = !!(user && user.modulePermOverride);
-        root.querySelector('#u-override').checked = override;
-        root.querySelector('#u-matrix-wrap').style.display = override ? 'block' : 'none';
-        if (override) {
-            draftMatrix = { ...(user.modules || {}) };
-            paintUserMatrix();
-            draftMatrix = { ...(user.modules || {}) };
-            root.querySelector('#u-matrix').querySelectorAll('.perm-opt').forEach(opt => {
-                const tr = opt.closest('tr[data-module]');
-                if (tr) opt.classList.toggle('active', (draftMatrix[tr.dataset.module] || null) === (opt.dataset.value || null));
-            });
+    const roleAction = (text, prompt, payload) => writeRoles(text, async () => {
+        if (!(await confirm({ message: prompt, danger: true, confirmText: text })) || !live()) return;
+        requireOk(await system.perms.reset(payload), `${text}失败`);
+        report(`已${text}`, 'success');
+        await reload();
+    });
+    const head = by('user-head');
+    head.innerHTML = '<button type="button" class="btn btn-primary">+ 添加用户</button>';
+    const roleActions = by('role-actions');
+    roleActions.innerHTML = '<button type="button" class="btn btn-ghost" data-user-reset>清空用户覆写</button><button type="button" class="btn btn-ghost" data-reset>恢复默认</button><button type="button" class="btn btn-ghost" data-save>保存角色权限</button>';
+    scope.on(head.querySelector('button'), 'click', () => showUser(null));
+    scope.on(roleActions.querySelector('[data-user-reset]'), 'click', () => roleAction('清空用户覆写', '清空所有账号的独立模块权限，统一回归角色权限？', { scope: 'users' }));
+    scope.on(roleActions.querySelector('[data-reset]'), 'click', () => roleAction('恢复默认', '将运维员和审计员的模块权限恢复为系统默认值？', {}));
+    scope.on(roleActions.querySelector('[data-save]'), 'click', () => writeRoles('保存模块权限', async () => {
+        const enabled = switchEl.checked;
+        const staged = Object.entries(drafts).filter(([role]) => role !== ADMIN).map(([role, values]) => [role, { ...values }]);
+        for (const [role, matrix] of staged) {
+            if (!live()) return;
+            requireOk(await system.perms.save({ role, matrix, modulePermEnabled: enabled }), `「${role}」权限保存失败`);
         }
-        userModal.classList.add('open');
-    };
+        if (!live()) return;
+        requireOk(await system.perms.save({ modulePermEnabled: enabled }), '权限总开关保存失败');
+        report('模块权限已保存，受影响的会话需重新登录', 'success');
+        if (live()) await permissions.load();
+    }));
+    scope.on(switchEl, 'change', e => { if (!guardAdmin('切换权限总开关')) e.target.checked = !e.target.checked; });
+    scope.on(matrixHost, 'change', e => { if (activeRole !== ADMIN && readMatrixChange(e, drafts[activeRole])) summary(); });
+    scope.on(matrixHost, 'click', e => { if (e.target.closest('[data-retry]')) permissions.load(); });
 
-    root.querySelector('#btn-add-user').addEventListener('click', () => {
-        if (!guardAdmin('新增用户')) return;
-        openUserModal(null);
-    });
-    userModal.querySelectorAll('[data-close]').forEach(el => el.addEventListener('click', () => userModal.classList.remove('open')));
-
-    root.querySelector('#u-role').addEventListener('change', () => {
-        draftMatrix = null;
-        if (root.querySelector('#u-override').checked) paintUserMatrix();
-    });
-
-    root.querySelector('#u-override').addEventListener('change', e => {
-        const on = e.target.checked;
-        root.querySelector('#u-matrix-wrap').style.display = on ? 'block' : 'none';
-        draftMatrix = null;
-        if (on) paintUserMatrix();
-    });
-
-    root.querySelector('#user-save').addEventListener('click', async () => {
-        if (!guardAdmin('保存用户')) return;
-        const username = root.querySelector('#u-name').value.trim();
-        const role = root.querySelector('#u-role').value;
-        const override = root.querySelector('#u-override').checked;
-
-        if (!editingUser && !username) { toast('请填写用户名', 'warn'); return; }
-        if (override && role === '系统管理员') { toast('系统管理员固定拥有全部模块权限，无需自定义', 'warn'); return; }
-
-        const payload = {
-            id: editingUser ? editingUser.id : undefined,
-            username: username || (editingUser && editingUser.username),
-            role,
-            enabled: editingUser ? editingUser.enabled !== false : true,
-            modulePerms: override ? draftMatrix : null
+    function showUser(user) {
+        if (!guardAdmin(user ? '配置用户权限' : '添加用户') || panel.isOpen) return;
+        if (permissions.loading || permissions.error || !permissions.data?.[0]?.roleDefaults || !permissions.data?.[1]) {
+            report('角色权限尚未加载，请在角色权限区重试。', 'warn'); return;
+        }
+        const [meta, perms] = permissions.data;
+        const version = ++editing;
+        let personal = user?.modulePermOverride ? { ...user.modules } : null;
+        panel.setTitle(user ? `编辑用户 · ${user.username}` : '添加用户');
+        const f = form(panel.body, { fields: [
+            { name: 'username', label: '用户名', required: true, disabled: !!user, validate: v => v.trim() ? true : '请填写用户名' },
+            { name: 'role', label: '角色', type: 'select', options: ROLES.map(value => ({ value, label: value })) },
+            { name: 'password', label: user ? '新密码' : '初始密码', type: 'password', span: 2, hint: user ? '留空不修改。' : '留空使用系统默认初始口令；首次登录需要修改。' },
+            { name: 'override', label: '为该账号单独配置模块权限', type: 'switch', span: 2, hint: '关闭时继承角色权限。' }
+        ], onChange: (_, name) => { if (name === 'role' || name === 'override') { personal = null; paintPersonal(); } } });
+        const personalHost = document.createElement('div'); panel.body.appendChild(personalHost);
+        const paintPersonal = () => {
+            const role = f.get('role');
+            const admin = role === ADMIN;
+            if (admin) f.set('override', false);
+            f.disable('override', admin);
+            personalHost.innerHTML = '';
+            if (!f.get('override')) return;
+            personal ||= { ...(perms.roles?.[role] || meta.roleDefaults[role] || {}) };
+            personalHost.innerHTML = matrixHtml(meta, personal, 'user', false);
         };
-        const pwd = root.querySelector('#u-password').value;
-        if (pwd) payload.password = pwd;
+        personalHost.addEventListener('change', e => readMatrixChange(e, personal));
+        f.setValues({ username: user?.username || '', role: user?.role || DEFAULT_ROLE, override: !!personal });
+        paintPersonal();
+        panel.setFooter([
+            { label: '取消', onClick: () => panel.requestClose() },
+            { label: '保存用户', primary: true, busyText: '保存中…', onClick: async () => {
+                if (!guardAdmin('保存用户') || userBusy) return;
+                const { ok, data } = f.validate();
+                if (!ok) return;
+                userBusy = true;
+                try {
+                    const { role, password, override } = data;
+                    const payload = { id: user?.id, username: data.username.trim(), role, enabled: user?.enabled !== false, modulePerms: override ? personal : null };
+                    if (password) payload.password = password;
+                    requireOk(await system.users.save(payload), '保存用户失败');
+                    report(user ? '用户已更新' : '用户已添加', 'success');
+                    if (live() && version === editing) panel.close();
+                    await reload();
+                } catch (e) { report(e.message || '保存用户失败', 'danger'); }
+                finally { userBusy = false; }
+            } }
+        ]);
+        panel.open();
+    }
 
-        const res = await api.system.users.save(payload);
-        if (res && res.ok) {
-            toast(editingUser ? '用户已更新' : '用户已添加', 'success');
-            userModal.classList.remove('open');
-            await Promise.all([loadUsers(), loadPerms()]);
-        } else {
-            toast((res && res.message) || '保存失败', 'danger');
-        }
+    const userTable = table(by('user-grid'), {
+        columns: [
+            { key: 'username', label: '用户名' }, { key: 'role', label: '角色', render: u => tag(u.role) },
+            { key: 'enabled', label: '状态', render: u => status(u.enabled ? 'ok' : 'neutral', u.enabled ? '正常' : '已停用') },
+            { key: 'modules', label: '模块权限', render: u => `${tag(u.modulePermOverride ? '单独配置' : '继承角色')} ${u.visibleModules?.length || 0} 个模块` },
+            { key: 'lastLoginAt', label: '最近登录', mono: true }
+        ],
+        actions: [
+            { key: 'edit', label: '配置', run: showUser },
+            { key: 'toggle', label: '启用 / 停用', run: async u => {
+                if (!guardAdmin('启停用户')) return;
+                try {
+                    requireOk(await system.users.save({ id: u.id, username: u.username, role: u.role, enabled: !u.enabled }), '启停用户失败');
+                    report(u.enabled ? '用户已停用' : '用户已启用', 'success');
+                    if (live()) await accounts.load();
+                } catch (e) { report(e.message, 'danger'); }
+            } },
+            { key: 'delete', label: '删除', danger: true, run: async u => {
+                if (!guardAdmin('删除用户') || !(await confirm({ message: `确认删除用户「${u.username}」？`, danger: true, confirmText: '删除' })) || !live()) return;
+                try { requireOk(await system.users.remove(u.id), '删除用户失败'); report('用户已删除', 'success'); await reload(); }
+                catch (e) { report(e.message, 'danger'); }
+            } }
+        ], onRetry: () => accounts.load(), empty: '暂无用户'
     });
-
-    userTbody.addEventListener('click', async e => {
-        const btn = e.target.closest('[data-act]');
-        if (!btn) return;
-        const id = btn.closest('tr').dataset.id;
-        const user = users.find(u => u.id === id);
-        if (!user) return;
-
-        if (btn.dataset.act === 'perms') {
-            if (!guardAdmin('配置用户权限')) return;
-            openUserModal(user);
-        } else if (btn.dataset.act === 'toggle') {
-            if (!guardAdmin('启停用户')) return;
-            const res = await api.system.users.save({ id, username: user.username, role: user.role, enabled: !user.enabled });
-            if (res && res.ok) { toast(`用户已${user.enabled ? '停用' : '启用'}`, 'success'); await loadUsers(); }
-            else toast((res && res.message) || '操作失败', 'danger');
-        } else if (btn.dataset.act === 'delete') {
-            if (!guardAdmin('删除用户')) return;
-            if (!confirm(`确认删除用户 ${user.username}？`)) return;
-            const res = await api.system.users.remove(id);
-            if (res && res.ok) { toast('用户已删除', 'success'); await Promise.all([loadUsers(), loadPerms()]); }
-            else toast((res && res.message) || '删除失败', 'danger');
-        }
-    });
-
-    await Promise.all([loadUsers(), loadPerms()]);
-    applyReadonly(root);
+    scope.defer(accounts.subscribe(() => userTable.update({ rows: accounts.data || [], loading: accounts.loading, error: accounts.error })));
+    scope.defer(permissions.subscribe(configureRoles));
+    scope.defer(() => { accounts.dispose(); permissions.dispose(); panel.destroy(); userTable.destroy(); });
+    reload();
+    return scope.dispose;
 }

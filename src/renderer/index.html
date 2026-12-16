@@ -5,7 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SgOps · 批量运维管理平台</title>
     <link rel="stylesheet" href="./vendor/xterm/xterm.css">
+    <!-- 设计 token 必须先于 main.css：main.css 里大量变量引用它 -->
+    <link rel="stylesheet" href="./styles/tokens.css">
     <link rel="stylesheet" href="./styles/main.css">
+    <link rel="stylesheet" href="./styles/kit.css">
+    <link rel="stylesheet" href="./styles/ai-panel.css">
+    <link rel="stylesheet" href="./styles/ai-config.css">
+    <link rel="stylesheet" href="./styles/ai-board.css">
 </head>
 <body>
     <div class="app">
@@ -15,17 +21,16 @@
                 <div class="brand-name">SgOps<span>批量运维管理平台</span></div>
             </div>
             <nav class="nav" id="nav"></nav>
-            <!-- AI 常驻入口（渐变卡）：点击展开右侧工作台，Shift+A 随时唤起 -->
-            <div class="ai-entry" id="ai-entry" style="display:none" title="AI 运维助手 · Shift+A">
-                <div class="ai-entry-icon">
+            <button type="button" class="ai-entry" id="ai-entry" style="display:none" title="AI 运维助手 · Shift+A" aria-controls="ai-panel" aria-expanded="false" aria-keyshortcuts="Shift+A">
+                <span class="ai-entry-icon" aria-hidden="true">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></svg>
-                </div>
-                <div class="ai-entry-meta">
+                </span>
+                <span class="ai-entry-meta">
                     <strong>AI 运维助手</strong>
-                    <span>Shift + A · 随时唤起</span>
-                </div>
-                <svg class="ai-entry-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
-            </div>
+                    <span id="ai-entry-state">打开工作台</span>
+                </span>
+                <kbd>⇧ A</kbd>
+            </button>
             <div class="sidebar-footer">
                 <div class="user-chip" id="sidebar-user"></div>
                 <div class="version">v1.1.0 · 本地部署</div>
@@ -53,16 +58,16 @@
             <div class="main-body">
                 <main class="content" id="content"></main>
 
-                <!-- AI 常驻工作台（480px，推挤主内容不遮挡） -->
-                <aside class="ai-panel" id="ai-panel">
+                <aside class="ai-panel" id="ai-panel" aria-label="AI 工作台" inert>
                     <div class="ai-panel-head">
                         <div class="ai-panel-title">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></svg>
-                            <strong>AI 运维助手</strong>
+                            <strong>AI 工作台</strong>
                             <span class="ai-panel-model" id="ai-model-tag" style="display:none"></span>
                         </div>
                         <div class="ai-panel-actions">
-                            <button class="icon-btn" id="ai-sessions" title="历史会话">
+                            <button type="button" class="icon-btn" id="ai-new-chat" title="新建会话" aria-label="新建会话"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14M12 5v14"/></svg></button>
+                            <button class="icon-btn" id="ai-sessions" title="历史会话" aria-controls="ai-sessions-pop" aria-expanded="false">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9"/><polyline points="3 4 3 9 8 9"/><polyline points="12 7 12 12 15.5 13.5"/></svg>
                             </button>
                             <button class="icon-btn" id="ai-clear" title="清空当前会话">
@@ -74,7 +79,7 @@
                         </div>
                     </div>
                     <!-- 宽度拖拽柄（左侧贴边，拖动调整工作台宽度） -->
-                    <div class="ai-resizer" id="ai-resizer" title="拖动调整 AI 工作台宽度（300 - 720px）"></div>
+                    <div class="ai-resizer" id="ai-resizer" role="separator" tabindex="0" aria-label="调整工作台宽度" aria-orientation="vertical" aria-valuemin="300" aria-valuemax="720" aria-valuenow="440" title="拖动或按左右键调整宽度，双击恢复默认"></div>
                     <div class="ai-panel-bar">
                         <div class="ai-bar-item ai-bar-role">
                             <span class="ai-bar-label">角色</span>
@@ -125,14 +130,17 @@
                         <div class="ai-scope-hint">仅 Agent 模式生效：圈定后 AI 只能对勾选的主机 / 数据源 / 终端会话执行操作；全部不勾选表示不限制。</div>
                         <div class="ai-scope-list" id="ai-scope-list"></div>
                     </div>
-                    <div class="ai-chat" id="ai-chat"><div class="ai-empty">加载中...</div></div>
-                    <div class="ai-quick" id="ai-quick"></div>
+                    <div class="ai-chat" id="ai-chat" role="log" aria-label="会话消息" aria-live="off"><div class="ai-empty">正在读取会话…</div></div>
+                    <div class="ai-quick" id="ai-quick" aria-label="快捷指令"></div>
                     <div class="ai-input-bar">
-                        <textarea class="ai-input" id="ai-input" rows="2" placeholder="描述你的运维问题，AI 会结合当前页面上下文回答…"></textarea>
-                        <button class="btn btn-danger" id="ai-stop" style="display:none" title="停止当前生成（保留已输出内容）">停止</button>
-                        <button class="btn btn-primary" id="ai-send">发送</button>
+                        <textarea class="ai-input" id="ai-input" aria-label="输入运维问题" rows="2" placeholder="描述问题，或粘贴需要分析的日志…"></textarea>
+                        <div class="ai-composer-actions">
+                            <span id="ai-compose-state" role="status">Enter 发送 · Shift+Enter 换行</span>
+                            <button class="btn btn-danger btn-sm" id="ai-stop" style="display:none" title="停止当前生成（保留已输出内容）">停止</button>
+                            <button class="btn btn-primary btn-sm" id="ai-send">发送</button>
+                        </div>
                     </div>
-                    <div class="ai-foot-hint">Enter 发送 · Shift+Enter 换行 · 回答仅供参考，执行前请人工确认</div>
+                    <div class="ai-foot-hint">AI 回答仅供参考，执行前请人工确认</div>
                 </aside>
             </div>
         </div>

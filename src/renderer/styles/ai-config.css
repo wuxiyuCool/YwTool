@@ -1,0 +1,143 @@
+/* ============================================================
+   SgOps · AI 配置页样式
+   ------------------------------------------------------------
+   只服务于 src/renderer/pages/aiconfig.js 的功能分区导航。
+   全部颜色/间距/圆角走 tokens.css 语义变量，不出现裸色值。
+   窄内容用容器查询（容器宽度随右侧 AI 工作台推挤变化），
+   媒体查询仅作不支持容器查询时的兜底。
+   ============================================================ */
+
+.aicfg-page {
+    container: aicfg / inline-size;
+    min-width: 0;
+}
+
+/* ---------------- 分区布局 ---------------- */
+
+.aicfg-layout {
+    display: grid;
+    grid-template-columns: 168px minmax(0, 1fr);
+    gap: var(--sp-4);
+    align-items: start;
+}
+
+.aicfg-nav {
+    position: sticky;
+    top: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    padding: var(--sp-2);
+    background: var(--surface-1);
+    border: 1px solid var(--line-1);
+    border-radius: var(--r-lg);
+}
+
+.aicfg-nav-item {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    padding: 8px var(--sp-3);
+    border: 1px solid transparent;
+    border-radius: var(--r-sm);
+    background: transparent;
+    font-family: var(--font-sans);
+    font-size: var(--fs-12);
+    font-weight: 500;
+    color: var(--ink-2);
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background var(--dur-fast) var(--ease),
+                color var(--dur-fast) var(--ease),
+                border-color var(--dur-fast) var(--ease);
+}
+
+.aicfg-nav-item:hover {
+    background: var(--surface-sunken);
+    color: var(--ink-1);
+}
+
+.aicfg-nav-item.active {
+    background: var(--accent-50);
+    border-color: var(--accent-200);
+    color: var(--accent-700);
+    font-weight: 600;
+}
+
+.aicfg-panels,
+.aicfg-panel {
+    min-width: 0;
+}
+
+/* display 属性会盖掉 hidden，必须显式恢复 */
+.aicfg-panel[hidden] { display: none; }
+
+/* 面板间切换不做动画：配置页强调瞬时可读，不做视觉噪音 */
+
+/* 表单内容维持原来的窄列宽，避免长输入框在宽屏上拉伸到整行 */
+.aicfg-narrow {
+    max-width: 760px;
+}
+
+.aicfg-narrow .form-row {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+}
+
+/* ---------------- 提示条 ---------------- */
+
+.aicfg-notice {
+    margin-bottom: var(--sp-2);
+    line-height: var(--lh-normal);
+}
+
+.aicfg-notice strong { font-weight: 600; }
+
+/* 分区导航切换后，把焦点环留给面板内第一个可聚焦控件时不出现偏移 */
+.aicfg-panel > .card { min-width: 0; }
+
+/* 密钥输入框：机器数据等宽，便于核对长度而非内容 */
+.aicfg-narrow #ai-key { font-family: var(--font-mono); }
+
+/* ---------------- 窄内容适配 ---------------- */
+
+@container aicfg (max-width: 880px) {
+    .aicfg-layout { grid-template-columns: minmax(0, 1fr); }
+
+    .aicfg-nav {
+        position: static;
+        flex-direction: row;
+        overflow-x: auto;
+    }
+
+    .aicfg-nav-item {
+        width: auto;
+        flex: none;
+    }
+
+    /* Agent 卡的双栏在窄内容下堆叠，表格保留横向滚动不压缩列 */
+    .aicfg-panel .grid-2 { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container aicfg (max-width: 560px) {
+    .aicfg-narrow .form-row { grid-template-columns: minmax(0, 1fr); }
+
+    .aicfg-narrow .ai-profile-bar { flex-wrap: wrap; }
+    .aicfg-narrow .ai-profile-bar .select { flex-basis: 100%; }
+
+    .aicfg-narrow .ai-protocol-seg { display: flex; flex-direction: column; }
+    .aicfg-narrow .ai-protocol-opt { min-width: 0; width: 100%; }
+
+    .aicfg-notice { padding: 8px var(--sp-3); }
+}
+
+/* 兜底：不支持容器查询的浏览器按视口宽度收拢 */
+@media (max-width: 620px) {
+    .aicfg-layout { grid-template-columns: minmax(0, 1fr); }
+    .aicfg-nav { position: static; flex-direction: row; overflow-x: auto; }
+    .aicfg-nav-item { width: auto; flex: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .aicfg-nav-item { transition: none; }
+}

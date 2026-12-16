@@ -10,9 +10,10 @@
  */
 import { api, demoMode } from '../api.js';
 import { esc, toast, demoBanner, guardAdmin } from '../ui.js';
+import { createScope, status } from '../kit/index.js';
 
-let root = null;
-let rootClickHandler = null;   // 委托监听具名持有：#content 跨导航复用，重复 mount 先退订防累积
+/* UI 内核迁移：原模块级 root / rootClickHandler 是跨页残留状态（真实 bug 类）。
+   现在所有工具函数接收 root 参数，事件由 mount 内的 scope 统一绑定与清理。 */
 
 const copyBtn = '<button class="btn btn-ghost btn-sm sec-copy" title="复制到剪贴板">复制</button>';
 const outBox = (id, mono = true) => `<div class="sec-out ${mono ? 'mono' : ''}" id="${id}">—</div>`;
@@ -37,7 +38,7 @@ export function render() {
                 <div class="spacer"></div>
                 <button class="btn btn-primary btn-sm" id="sh-run">计算摘要</button>
             </div>
-            <div class="table-wrap"><table class="table" id="sh-table" style="display:none">
+            <div class="table-wrap"><table class="table" id="sh-table" hidden>
                 <tbody>
                     <tr><td style="width:90px">MD5</td><td class="mono" data-h="md5"></td><td style="width:60px">${copyBtn}</td></tr>
                     <tr><td>SHA-1</td><td class="mono" data-h="sha1"></td><td>${copyBtn}</td></tr>
@@ -112,7 +113,7 @@ export function render() {
                 ${copyBtn}
             </div>
             ${outBox('sg-out')}
-            <pre class="code-output" id="sg-dump" style="display:none;margin-top:8px"></pre>
+            <pre class="code-output" id="sg-dump" hidden></pre>
         </div>
 
         <div class="card">
@@ -217,7 +218,7 @@ export function render() {
                 <button class="btn btn-ghost btn-sm" id="rsa-sign">签名</button>
                 <button class="btn btn-ghost btn-sm" id="rsa-verify">验签</button>
             </div>
-            <div class="form-item" id="rsa-sig-wrap" style="display:none"><label>签名值（Base64，验签用）</label><input class="input mono" id="rsa-sig"></div>
+            <div class="form-item" id="rsa-sig-wrap" hidden><label>签名值（Base64，验签用）</label><input class="input mono" id="rsa-sig"></div>
             ${outBox('rsa-out')}
         </div>
     </div>`;
@@ -227,23 +228,24 @@ export function render() {
  * 工具逻辑
  * ------------------------------------------------------------------ */
 
-function setOut(id, text) {
+function setOut(root, id, text) {
     const el = root.querySelector('#' + id);
-    el.textContent = text || '—';
+    if (el) el.textContent = text || '—';
 }
 
-async function runHash() {
+async function runHash(root) {
     const text = root.querySelector('#sh-text').value;
     const res = await api.sec.hash({ text, inputEncoding: root.querySelector('#sh-enc').value });
     if (!res || !res.ok) { toast((res && res.message) || '计算失败', 'danger'); return; }
     const table = root.querySelector('#sh-table');
-    table.style.display = '';
-    Object.entries(res.hashes).forEach(([algo, value]) => {
-        table.querySelector(`[data-h="${algo}"]`).textContent = value;
+    table.hidden = false;
+    Object.entries((res.hashes || {})).forEach(([algo, value]) => {
+        const cell = table.querySelector(`[data-h="${algo}"]`);
+        if (cell) cell.textContent = value;
     });
 }
 
-function runEncode(kind) {
+function runEncode(root, kind) {
     const src = root.querySelector('#ec-text').value;
     const tries = {
         b64e: () => b64Encode(src),
@@ -260,7 +262,7 @@ function runEncode(kind) {
         b32d: () => base32Decode(src),
         crc: () => crc32(src)
     };
-    try { setOut('ec-out', tries[kind]()); }
+    try { setOut(root, 'ec-out', tries[kind]()); }
     catch (e) { toast('转换失败：输入不是该编码的合法内容', 'warn'); }
 }
 
@@ -322,7 +324,7 @@ function crc32(text) {
 
 /* ---------------- HMAC / PBKDF2 / 压缩 / RSA ---------------- */
 
-async function runHmac(pbkdf2Mode) {
+async function runHmac(root, pbkdf2Mode) {
     const text = root.querySelector('#hm-text').value;
     const key = root.querySelector('#hm-key').value;
     const algo = root.querySelector('#hm-algo').value;
@@ -341,10 +343,10 @@ async function runHmac(pbkdf2Mode) {
         res = await api.sec.hmac({ text, key, algo, outEncoding: 'hex' });
         meta.textContent = '';
     }
-    setOut('hm-out', res && res.ok ? res.result : ((res && res.message) || '失败'));
+    setOut(root, 'hm-out', res && res.ok ? res.result : ((res && res.message) || '失败'));
 }
 
-async function runCodec() {
+async function runCodec(root) {
     const mode = root.querySelector('#zc-mode').value;
     const data = root.querySelector('#zc-text').value;
     if (!data) { toast('请输入内容', 'warn'); return; }
@@ -355,15 +357,15 @@ async function runCodec() {
         outEncoding: 'base64'
     });
     root.querySelector('#zc-meta').textContent = res && res.ok ? `输出 ${res.bytes} 字节` : '';
-    setOut('zc-out', res && res.ok ? res.result : ((res && res.message) || '失败'));
+    setOut(root, 'zc-out', res && res.ok ? res.result : ((res && res.message) || '失败'));
 }
 
-async function runRsa(action) {
-    const out = id => setOut('rsa-out', id);
+async function runRsa(root, action) {
+    const out = id => setOut(root, 'rsa-out', id);
     const text = root.querySelector('#rsa-text').value;
     const publicKey = root.querySelector('#rsa-pub').value;
     const privateKey = root.querySelector('#rsa-priv').value;
-    root.querySelector('#rsa-sig-wrap').style.display = action === 'verify' ? '' : 'none';
+    root.querySelector('#rsa-sig-wrap').hidden = action !== 'verify';
     if (action === 'generate') {
         out('生成中（2048-4096 位约需 1-3 秒）...');
         const res = await api.sec.rsa({ action, modulusLength: Number(root.querySelector('#rsa-bits').value) });
@@ -383,7 +385,7 @@ async function runRsa(action) {
     out(res.result);
 }
 
-async function runCipher(mode) {
+async function runCipher(root, mode) {
     const payload = {
         mode,
         algorithm: root.querySelector('#ci-alg').value,
@@ -396,16 +398,16 @@ async function runCipher(mode) {
     };
     const res = await api.sec.cipher(payload);
     if (res && res.ok) {
-        setOut('ci-out', res.result);
+        setOut(root, 'ci-out', res.result);
         root.querySelector('#ci-note').textContent = res.note || '';
     } else {
-        setOut('ci-out', '');
+        setOut(root, 'ci-out', '');
         root.querySelector('#ci-note').textContent = '';
         toast((res && res.message) || '运算失败', 'danger');
     }
 }
 
-async function runSgDecrypt() {
+async function runSgDecrypt(root) {
     const data = root.querySelector('#sg-text').value.trim();
     if (!data) { toast('请输入 Base64 密文', 'warn'); return; }
     const res = await api.sec.sgDecrypt({
@@ -415,25 +417,25 @@ async function runSgDecrypt() {
     });
     const dump = root.querySelector('#sg-dump');
     if (res && res.ok) {
-        setOut('sg-out', res.text || '（无可打印字符，见下方十六进制视图）');
+        setOut(root, 'sg-out', res.text || '（无可打印字符，见下方十六进制视图）');
         root.querySelector('#sg-meta').textContent = `解出 ${res.bytes} 字节`;
-        dump.style.display = '';
+        dump.hidden = false;
         dump.textContent = res.hexdump;
     } else {
-        setOut('sg-out', '');
+        setOut(root, 'sg-out', '');
         root.querySelector('#sg-meta').textContent = '';
-        dump.style.display = 'none';
+        dump.hidden = true;
         toast((res && res.message) || '解密失败', 'danger');
     }
 }
 
-async function runJwt() {
+async function runJwt(root) {
     const res = await api.sec.jwt({ token: root.querySelector('#jwt-token').value, secret: root.querySelector('#jwt-secret').value });
     const box = root.querySelector('#jwt-result');
     if (!res || !res.ok) { box.innerHTML = `<div class="alert danger"><span>${esc((res && res.message) || '解析失败')}</span></div>`; return; }
-    const verdict = res.valid === true ? '<span class="badge green">签名有效</span>'
-        : res.valid === false ? '<span class="badge red">签名不符</span>'
-            : (res.verifyNote ? `<span class="badge gray">${esc(res.verifyNote)}</span>` : '<span class="badge gray">未验签</span>');
+    const verdict = res.valid === true ? status('ok', '签名有效')
+        : res.valid === false ? status('danger', '签名不符')
+            : status('neutral', res.verifyNote || '未验签');
     box.innerHTML = `
         ${verdict}
         <div class="muted" style="font-size:12px;margin:8px 0 2px">Header</div>
@@ -448,12 +450,12 @@ function randFrom(set, len) {
     return Array.from(bytes, b => set[b % set.length]).join('');
 }
 
-function runRandom(kind) {
-    if (kind === 'uuid') { setOut('rg-out', crypto.randomUUID()); return; }
+function runRandom(root, kind) {
+    if (kind === 'uuid') { setOut(root, 'rg-out', crypto.randomUUID()); return; }
     if (kind === 'hex') {
         const bytes = new Uint8Array(32);
         crypto.getRandomValues(bytes);
-        setOut('rg-out', Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(''));
+        setOut(root, 'rg-out', Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(''));
         return;
     }
     const len = Math.min(128, Math.max(4, Number(root.querySelector('#rg-len').value) || 16));
@@ -462,10 +464,10 @@ function runRandom(kind) {
         alnum: 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789',
         hexc: '0123456789abcdef'
     }[root.querySelector('#rg-set').value] || 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-    setOut('rg-out', randFrom(set, len));
+    setOut(root, 'rg-out', randFrom(set, len));
 }
 
-async function runQrGenerate() {
+async function runQrGenerate(root) {
     if (!guardAdmin('生成二维码')) return;
     const text = root.querySelector('#qr-text').value;
     if (!text.trim()) { toast('请输入要编码的内容', 'warn'); return; }
@@ -479,7 +481,7 @@ async function runQrGenerate() {
     }
 }
 
-async function runQrDecode() {
+async function runQrDecode(root) {
     if (!guardAdmin('识别二维码')) return;
     const file = root.querySelector('#qr-file').files[0];
     if (!file) { toast('请先选择图片文件', 'warn'); return; }
@@ -502,60 +504,67 @@ async function runQrDecode() {
  * 挂载
  * ------------------------------------------------------------------ */
 
-export async function mount(r) {
-    root = r;
+export function mount(root) {
+    const scope = createScope();
+    const on = (sel, type, fn) => scope.on(root.querySelector(sel), type, fn);
+    const onAll = (sel, type, fn) => root.querySelectorAll(sel).forEach(el => scope.on(el, type, () => fn(el)));
 
-    root.querySelector('#sh-run').addEventListener('click', runHash);
-    root.querySelectorAll('[data-ec]').forEach(btn => btn.addEventListener('click', () => runEncode(btn.dataset.ec)));
-    root.querySelector('#ci-enc').addEventListener('click', () => runCipher('encrypt'));
-    root.querySelector('#ci-dec').addEventListener('click', () => runCipher('decrypt'));
-    root.querySelector('#sg-run').addEventListener('click', runSgDecrypt);
-    root.querySelector('#jwt-run').addEventListener('click', runJwt);
-    root.querySelector('#rg-pwd').addEventListener('click', () => runRandom('pwd'));
-    root.querySelector('#rg-uuid').addEventListener('click', () => runRandom('uuid'));
-    root.querySelector('#rg-hex').addEventListener('click', () => runRandom('hex'));
-    root.querySelector('#qr-gen').addEventListener('click', runQrGenerate);
-    root.querySelector('#qr-decode').addEventListener('click', runQrDecode);
-    root.querySelector('#hm-run').addEventListener('click', () => runHmac(false));
-    root.querySelector('#hm-pbkdf2').addEventListener('click', () => runHmac(true));
-    root.querySelector('#zc-run').addEventListener('click', runCodec);
-    root.querySelector('#rsa-gen').addEventListener('click', () => runRsa('generate'));
-    root.querySelector('#rsa-enc').addEventListener('click', () => runRsa('encrypt'));
-    root.querySelector('#rsa-dec').addEventListener('click', () => runRsa('decrypt'));
-    root.querySelector('#rsa-sign').addEventListener('click', () => runRsa('sign'));
-    root.querySelector('#rsa-verify').addEventListener('click', () => runRsa('verify'));
+    on('#sh-run', 'click', () => runHash(root));
+    onAll('[data-ec]', 'click', el => runEncode(root, el.dataset.ec));
+    on('#ci-enc', 'click', () => runCipher(root, 'encrypt'));
+    on('#ci-dec', 'click', () => runCipher(root, 'decrypt'));
+    on('#sg-run', 'click', () => runSgDecrypt(root));
+    on('#jwt-run', 'click', () => runJwt(root));
+    on('#rg-pwd', 'click', () => runRandom(root, 'pwd'));
+    on('#rg-uuid', 'click', () => runRandom(root, 'uuid'));
+    on('#rg-hex', 'click', () => runRandom(root, 'hex'));
+    on('#qr-gen', 'click', () => runQrGenerate(root));
+    on('#qr-decode', 'click', () => runQrDecode(root));
+    on('#hm-run', 'click', () => runHmac(root, false));
+    on('#hm-pbkdf2', 'click', () => runHmac(root, true));
+    on('#zc-run', 'click', () => runCodec(root));
+    on('#rsa-gen', 'click', () => runRsa(root, 'generate'));
+    on('#rsa-enc', 'click', () => runRsa(root, 'encrypt'));
+    on('#rsa-dec', 'click', () => runRsa(root, 'decrypt'));
+    on('#rsa-sign', 'click', () => runRsa(root, 'sign'));
+    on('#rsa-verify', 'click', () => runRsa(root, 'verify'));
 
-    if (rootClickHandler) root.removeEventListener('click', rootClickHandler);
-    rootClickHandler = e => {
-        const btn = e.target.closest('.sec-copy');
-        if (!btn) return;
-        const scope = btn.closest('.card') || btn.closest('.toolbar').parentElement;
-        const text = scope.querySelector('.sec-out') ? scope.querySelector('.sec-out').textContent
-            : (btn.closest('tr') ? btn.closest('tr').querySelector('.mono').textContent : '');
-        if (text && text !== '—') {
+    // 复制按钮：一个委托覆盖所有工具卡，切页随 scope 解绑，不跨导航累积
+    scope.delegate(root, 'click', '.sec-copy', (e, btn) => {
+        const card = btn.closest('.card') || (btn.closest('.toolbar') || {}).parentElement;
+        if (!card) return;
+        const box = card.querySelector('.sec-out');
+        const text = box ? box.textContent
+            : (btn.closest('tr') ? (btn.closest('tr').querySelector('.mono') || {}).textContent : '');
+        if (text && text !== '—' && navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(text).then(() => toast('已复制', 'success'), () => toast('复制失败', 'warn'));
         }
-    };
-    root.addEventListener('click', rootClickHandler);
+    });
 
-    try {
-        const algs = await api.sec.ciphers();
-        root.querySelector('#ci-alg').innerHTML = (algs || ['AES-256-CBC']).map(a => `<option>${esc(a)}</option>`).join('');
-    } catch (err) { /* 演示回退已兜底 */ }
+    (async () => {
+        try {
+            const algs = await api.sec.ciphers();
+            if (scope.isDisposed()) return;
+            root.querySelector('#ci-alg').innerHTML = (algs || ['AES-256-CBC']).map(a => `<option>${esc(a)}</option>`).join('');
+        } catch (err) { /* 演示回退已兜底 */ }
 
-    try {
-        const d = await api.sec.drivers();
-        const badge = root.querySelector('#qr-deps');
-        const missing = [];
-        if (!d.qrcode) missing.push('qrcode');
-        if (!d.jimp || !d.jsqr) missing.push('jimp', 'jsqr');
-        if (missing.length) {
-            badge.className = 'badge amber';
-            badge.textContent = `缺依赖：npm i ${[...new Set(missing)].join(' ')}`;
-            badge.title = '二维码功能不可用，其余工具不受影响';
-        } else {
-            badge.className = 'badge green';
-            badge.textContent = '二维码依赖就绪';
-        }
-    } catch (err) { /* ignore */ }
+        try {
+            const d = await api.sec.drivers();
+            if (scope.isDisposed()) return;
+            const badge = root.querySelector('#qr-deps');
+            const missing = [];
+            if (!d.qrcode) missing.push('qrcode');
+            if (!d.jimp || !d.jsqr) missing.push('jimp', 'jsqr');
+            if (missing.length) {
+                badge.className = 'badge amber';
+                badge.textContent = `缺依赖：npm i ${[...new Set(missing)].join(' ')}`;
+                badge.title = '二维码功能不可用，其余工具不受影响';
+            } else {
+                badge.className = 'badge green';
+                badge.textContent = '二维码依赖就绪';
+            }
+        } catch (err) { /* ignore */ }
+    })();
+
+    return scope.dispose;
 }

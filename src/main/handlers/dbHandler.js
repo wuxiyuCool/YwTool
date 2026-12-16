@@ -16,6 +16,7 @@ const audit = require('../auditLogger');
 const auth = require('../auth');
 const dbAdapters = require('../dbAdapters');
 const etl = require('../etl');
+const etlHandler = require('./etlHandler');
 
 const MAX_STATEMENTS = 10;
 const MAX_ROWS = 500;
@@ -146,7 +147,11 @@ function toCsv(columns, rows) {
     return head + '\r\n' + body;
 }
 
-function setup(ipcMain) {
+function setup(ipcMain, mainWindow) {
+    // V2：注册任务化 ETL 通道（SGOPS_ETL_V2=0 时跳过）
+    // mainWindow 可能在 setup 时还未创建（index.js 先 registerIpc 后 createWindow）
+    // etlHandler.setup 内部通过闭包引用，延迟绑定即可
+    etlHandler.setup(mainWindow);
     ipcMain.handle('sql:execute', (e, { sourceId, sql }) => executeSql(sourceId, sql));
 
     ipcMain.handle('sql:export', (e, { columns, rows, filename }) => {
@@ -282,8 +287,11 @@ function setup(ipcMain) {
             }));
         }));
 
-    /** 执行同步任务（支持 dryRun 试运行）；进度经 data:progress 推送 */
+    /** 执行同步任务（支持 dryRun 试运行）；进度经 data:progress 推送
+     *  V2 模式下正式执行改为任务化：立即返回 { ok:true, async:true, runId } */
     ipcMain.handle('db:etl:run', async (event, { task } = {}) => {
+        const v2 = await etlHandler.handleRunV2(event, { task });
+        if (v2) return v2;
         const send = payload => {
             if (!event.sender.isDestroyed()) event.sender.send('data:progress', payload);
         };

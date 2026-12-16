@@ -114,6 +114,11 @@ app.whenReady().then(() => {
     registerIpc();
     createWindow();
 
+    // ETL V2：窗口创建后绑定推送目标（SGOPS_ETL_V2=0 时 bindWindow 是空操作）
+    try {
+        require('./handlers/etlHandler').bindWindow(mainWindow);
+    } catch (e) { /* etlHandler 不存在时静默跳过（防旧构建兼容问题） */ }
+
     // 任务调度器（30s 心跳，到点执行定时任务）
     scheduler.start();
 });

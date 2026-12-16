@@ -25,6 +25,8 @@ const containers = require('./containers');
 const approval = require('./agent/approval');
 // P2 工具层三段式（prepare → dispatch → settle）；flag 关闭时本文件走逐字不变的旧路径
 const toolsRuntime = require('./runtime/tools');
+// P4：操作目标圈定原样迁出到 runtime/scope.js，本文件薄转发
+const { checkScope } = require('./runtime/scope');
 // P1 新纳入审批链的工具：flag 关闭时回退旧行为（不进审批链）
 const APPROVAL_V2_TOOLS = new Set(['execute_sql', 'save_script']);
 
@@ -1049,27 +1051,6 @@ async function runTool(name, args = {}, ctx = {}) {
         if (approvalOutcome) out.approval = approvalOutcome;
         return out;
     }
-}
-
-const SCOPE_KEY = { host: 'hostIds', db: 'dbIds', terminal: 'sessionIds' };
-const SCOPE_LABEL = { host: '主机', db: '数据源', terminal: '终端会话' };
-
-/** 返回错误文案（null=放行）。scope 缺失=未启用圈定；某类清单存在但为空 → 拒绝并提示圈定 */
-function checkScope(tool, args = {}, ctx = {}) {
-    const scope = ctx.scope;
-    if (!scope) return null;
-    const list = scope[SCOPE_KEY[tool.scopeKind]];
-    if (!Array.isArray(list)) return null;
-    if (!list.length) {
-        return `当前未圈定任何${SCOPE_LABEL[tool.scopeKind]}目标：请提示用户在 AI 面板「操作目标」中勾选${SCOPE_LABEL[tool.scopeKind]}后再继续`;
-    }
-    const raw = args[tool.scopeArg];
-    const targets = Array.isArray(raw) ? raw : [raw];
-    const bad = targets.filter(x => !list.includes(String(x)));
-    if (bad.length) {
-        return `目标 [${bad.join(', ')}] 不在用户圈定的${SCOPE_LABEL[tool.scopeKind]}范围内；只允许：[${list.join(', ')}]`;
-    }
-    return null;
 }
 
 module.exports = { TOOLS, toolSchemas, toolCatalog, runTool, toolsOffFor, nodeOf, NODE_TOOL_POLICY };

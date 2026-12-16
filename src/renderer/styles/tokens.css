@@ -1,0 +1,329 @@
+/* ============================================================
+   SgOps 设计系统 · tokens
+   ------------------------------------------------------------
+   设计命题：「精密仪器」
+   界面像一台校准过的仪表，而不是一张宣传页。
+
+   四条硬规则（改任何颜色前先读）：
+   1. 层级靠明度，不靠阴影。surface-0（app 底）→ surface-1（卡片）
+      → surface-2（浮层/抽屉）。阴影只留给真正悬浮的东西。
+   2. 强调色唯一。青蓝只出现在主操作 / 当前态 / 焦点环三处；
+      其它地方出现强调色就是噪音。
+   3. 状态用「色点 + 文字」，不用整块色底徽章。降低扫视时的色块面积。
+   4. 机器数据（IP / 路径 / 命令 / 端口 / 时间 / 数字）一律等宽 +
+      tabular-nums，让列能对齐着读。
+
+   本文件同时重定义 main.css 依赖的旧变量名（--primary / --bg /
+   --card / --text-* / --border* / --radius* / --shadow-*），
+   因此未迁移的旧页面零改动即可换肤。
+   ============================================================ */
+
+:root {
+    /* ---------- 中性色：冷调石墨（chroma 0.012，色相 250）
+       不用纯灰：带一丝品牌色相，中性色与强调色才是一个家族。 ---------- */
+    --n-0:  oklch(100% 0 0);
+    --n-25: oklch(98.6% 0.003 250);
+    --n-50: oklch(97.2% 0.005 250);
+    --n-100: oklch(94.8% 0.008 250);
+    --n-150: oklch(92.2% 0.010 250);
+    --n-200: oklch(88.5% 0.012 250);
+    --n-300: oklch(80.0% 0.014 250);
+    --n-400: oklch(66.0% 0.016 250);
+    --n-500: oklch(52.0% 0.018 250);   /* 辅助文本：对 surface-0 也需 ≥4.5:1 */
+    --n-600: oklch(45.0% 0.020 250);
+    --n-700: oklch(36.0% 0.022 250);
+    --n-800: oklch(27.0% 0.022 250);
+    --n-900: oklch(20.0% 0.020 250);
+    --n-950: oklch(15.5% 0.018 250);
+
+    /* ---------- 强调色：青蓝（色相 215）
+       单一强调色。hover / active 靠明度变化，不换色相。 ---------- */
+    --accent-50:  oklch(97.0% 0.018 215);
+    --accent-100: oklch(93.5% 0.038 215);
+    --accent-200: oklch(87.0% 0.070 215);
+    --accent-400: oklch(72.0% 0.115 215);
+    --accent-500: oklch(60.0% 0.125 215);
+    --accent-600: oklch(52.0% 0.118 215);
+    --accent-700: oklch(43.0% 0.098 215);
+    --accent-900: oklch(27.0% 0.060 215);
+
+    /* ---------- 语义色：成功 / 危险 / 警告 / 信息
+       每色三档：solid（实心点/描边）、text（正文用，达 AA）、
+       soft（极浅底，仅用于需要成片提示的地方）。
+
+       关于色盲：成功与危险的明度已拉到「同时满足对比度约束」的上限，
+       但红色盲下红/绿亮度必然趋同——穷举所有可行组合，模拟后亮度比
+       全部 <1.25（见 .workbuddy/tmp-search.txt）。因此本系统不假设
+       颜色可分辨，状态一律三重编码：形状 + 文字 + 颜色。
+       形状见文件末尾「状态指示器」：● 成功 / ▲ 警告 / ■ 危险 / ○ 信息。 ---------- */
+    --ok-solid:   oklch(64.0% 0.145 158);
+    --ok-text:    oklch(43.0% 0.105 158);
+    --ok-soft:    oklch(95.5% 0.032 158);
+
+    --danger-solid: oklch(44.0% 0.175 22);
+    --danger-text:  oklch(46.0% 0.165 22);
+    --danger-soft:  oklch(95.8% 0.028 22);
+
+    --warn-solid: oklch(64.0% 0.140 62);
+    --warn-text:  oklch(47.0% 0.105 62);
+    --warn-soft:  oklch(96.5% 0.040 78);
+
+    --info-solid: oklch(58.0% 0.130 255);
+    --info-text:  oklch(44.0% 0.110 255);
+    --info-soft:  oklch(95.5% 0.030 255);
+
+    /* ---------- 表面：三级明度差 = 三级层级 ---------- */
+    --surface-0: var(--n-50);    /* app 底：最暗 */
+    --surface-1: var(--n-0);     /* 卡片 / 表格 */
+    --surface-2: var(--n-0);     /* 抽屉 / 浮层：最亮，靠描边与投影区分 */
+    --surface-sunken: var(--n-100);  /* 表头 / 分组条 / 代码块底 */
+
+    /* ---------- 文本：三级 + 反白 ---------- */
+    --ink-1: var(--n-900);   /* 主文本，14px 正文 */
+    --ink-2: var(--n-600);   /* 次要：标签、说明 */
+    --ink-3: var(--n-500);   /* 辅助：占位、禁用说明（对白底 ≥4.5:1） */
+    --ink-inverse: var(--n-0);
+
+    /* ---------- 描边：三级，层级越靠内越淡 ---------- */
+    --line-1: var(--n-150);   /* 卡片外框 */
+    --line-2: var(--n-200);   /* 表格行分隔 */
+    --line-3: oklch(62.0% 0.018 250);   /* 输入框 / 按钮描边：需对白底 ≥3:1 */
+
+    /* ---------- 侧边栏（深色锚点） ---------- */
+    --rail-bg: var(--n-950);
+    --rail-ink: oklch(72.0% 0.018 250);
+    --rail-ink-strong: var(--n-0);
+    --rail-line: oklch(26.0% 0.020 250);
+    --rail-active-bg: oklch(26.0% 0.040 215);
+    --rail-active-ink: oklch(86.0% 0.070 215);
+    --rail-hover-bg: oklch(22.0% 0.018 250);
+
+    /* ---------- 间距：4px 基数 ----------
+       页面用大档，组件内部用小档。不要出现 13px / 17px 这类随手值。 */
+    --sp-1: 4px;
+    --sp-2: 8px;
+    --sp-3: 12px;
+    --sp-4: 16px;
+    --sp-5: 20px;
+    --sp-6: 24px;
+    --sp-8: 32px;
+    --sp-10: 40px;
+
+    /* ---------- 圆角：收紧。仪器感，不是玩具感 ---------- */
+    --r-xs: 4px;
+    --r-sm: 6px;
+    --r-md: 8px;
+    --r-lg: 10px;
+    --r-xl: 14px;
+    --r-full: 999px;
+
+    /* ---------- 阴影：只给真正悬浮的东西 ----------
+       卡片不投影（靠描边 + 底色差）。 */
+    --elev-1: 0 1px 2px oklch(20% 0.02 250 / 0.06);
+    --elev-2: 0 4px 12px oklch(20% 0.02 250 / 0.10), 0 1px 3px oklch(20% 0.02 250 / 0.06);
+    --elev-3: 0 12px 32px oklch(20% 0.02 250 / 0.16), 0 2px 6px oklch(20% 0.02 250 / 0.08);
+
+    /* ---------- 字体 ---------- */
+    --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC",
+        "Microsoft YaHei UI", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+    --font-mono: "Cascadia Mono", "JetBrains Mono", "SF Mono", Consolas,
+        "Courier New", monospace;
+
+    /* ---------- 字阶：只有五档，不要新增 ----------
+       13 是正文基准。12 用于表格/标签，11 用于最细的辅助信息。 */
+    --fs-11: 11px;
+    --fs-12: 12px;
+    --fs-13: 13px;
+    --fs-15: 15px;
+    --fs-18: 18px;
+    --fs-26: 26px;   /* 仅 KPI 数字 */
+
+    --lh-tight: 1.25;
+    --lh-normal: 1.5;
+    --lh-loose: 1.65;
+
+    /* ---------- 动效：只服务层级与反馈 ----------
+       三档，不要出现 0.35s 这类随手值。 */
+    --ease: cubic-bezier(0.2, 0, 0, 1);
+    --dur-fast: 110ms;
+    --dur-base: 170ms;
+    --dur-slow: 260ms;
+
+    /* ---------- 焦点环：全站统一，键盘可达性靠它 ---------- */
+    --ring: 0 0 0 2px var(--surface-1), 0 0 0 4px var(--accent-500);
+    --ring-danger: 0 0 0 2px var(--surface-1), 0 0 0 4px var(--danger-solid);
+
+    /* ============================================================
+       旧变量别名：未迁移页面靠这一段零改动换肤。
+       新代码一律用上面的语义名，不要再用下面这些。
+       ============================================================ */
+    --primary: var(--accent-600);
+    --primary-hover: var(--accent-700);
+    --primary-soft: var(--accent-50);
+
+    --success: var(--ok-text);
+    --success-soft: var(--ok-soft);
+    --danger: var(--danger-text);
+    --danger-soft: var(--danger-soft);
+    --warn: var(--warn-text);
+    --warn-soft: var(--warn-soft);
+    --info: var(--info-text);
+    --info-soft: var(--info-soft);
+
+    --bg: var(--surface-0);
+    --card: var(--surface-1);
+    --border: var(--line-1);
+    --border-strong: var(--line-3);
+
+    --text-1: var(--ink-1);
+    --text-2: var(--ink-2);
+    --text-3: var(--ink-3);
+
+    --sidebar-bg: var(--rail-bg);
+    --sidebar-text: var(--rail-ink);
+    --sidebar-hover: var(--rail-ink-strong);
+    --sidebar-active-bg: var(--rail-active-bg);
+
+    --radius: var(--r-md);
+    --radius-lg: var(--r-lg);
+    --shadow-sm: var(--elev-1);
+    --shadow-md: var(--elev-2);
+
+    --font: var(--font-sans);
+    --mono: var(--font-mono);
+}
+
+/* ============================================================
+   全局基线
+   ============================================================ */
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+html, body { height: 100%; }
+
+body {
+    font-family: var(--font-sans);
+    font-size: var(--fs-13);
+    line-height: var(--lh-normal);
+    color: var(--ink-1);
+    background: var(--surface-0);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-variant-numeric: tabular-nums;   /* 数字列对齐着读 */
+    text-rendering: optimizeLegibility;
+}
+
+/* 机器数据：等宽 + 表格数字 */
+.mono, code, pre, kbd, samp {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+}
+
+/* 键盘可达：任何可聚焦元素都有统一焦点环。
+   鼠标点击不显示，键盘 Tab 才显示。 */
+:focus { outline: none; }
+
+:focus-visible {
+    outline: 2px solid var(--accent-500);
+    outline-offset: 2px;
+    border-radius: var(--r-xs);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+    box-shadow: var(--ring);
+    outline: none;
+}
+
+/* 尊重系统的动效偏好 */
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+    }
+}
+
+/* 滚动条：细、低对比，不抢注意力 */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+    background: var(--n-200);
+    border-radius: var(--r-full);
+    border: 3px solid transparent;
+    background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--n-300); background-clip: content-box; }
+
+/* 选中态：用强调色的浅档，不改字色 */
+::selection { background: var(--accent-100); color: var(--ink-1); }
+
+/* ============================================================
+   状态指示器：三重编码（形状 + 文字 + 颜色）
+
+   为什么需要：红色盲下成功绿与危险红的亮度必然趋同（已穷举验证），
+   单靠颜色区分状态对 8% 的男性用户不可用。
+
+   用法：
+     <span class="st st-ok"><i class="st-dot"></i><span class="st-label">在线</span></span>
+
+   规则：
+   - 形状两两不同：● 成功 / ▲ 警告 / ■ 危险 / ○ 信息（空心）
+   - 文字必填，不允许只有色点
+   - 颜色是冗余强化，去掉颜色后仍可分辨
+   ============================================================ */
+
+.st {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--fs-12);
+    font-weight: 500;
+    line-height: 1.4;
+    white-space: nowrap;
+    color: var(--ink-2);
+}
+
+.st-dot {
+    flex-shrink: 0;
+    width: 8px;
+    height: 8px;
+    background: currentColor;
+}
+
+/* ● 成功：圆点 */
+.st-ok .st-dot { border-radius: var(--r-full); color: var(--ok-solid); }
+.st-ok .st-label { color: var(--ok-text); }
+
+/* ▲ 警告：三角（用 clip-path 切，尺寸不变形） */
+.st-warn .st-dot {
+    color: var(--warn-solid);
+    clip-path: polygon(50% 0%, 100% 100%, 0% 100%);
+    border-radius: 0;
+}
+.st-warn .st-label { color: var(--warn-text); }
+
+/* ■ 危险：方块（比圆点更"重"，与危险语义相符） */
+.st-danger .st-dot { color: var(--danger-solid); border-radius: 1px; }
+.st-danger .st-label { color: var(--danger-text); }
+
+/* ○ 信息：空心圆环 */
+.st-info .st-dot {
+    color: var(--info-solid);
+    background: transparent;
+    border: 2px solid currentColor;
+    border-radius: var(--r-full);
+    width: 9px;
+    height: 9px;
+}
+.st-info .st-label { color: var(--info-text); }
+
+/* 中性：灰点，用于「未探测 / 已停用」这类无状态语义的情况 */
+.st-neutral .st-dot { color: var(--n-400); border-radius: var(--r-full); }
+.st-neutral .st-label { color: var(--ink-3); }
+

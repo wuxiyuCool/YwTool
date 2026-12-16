@@ -405,6 +405,7 @@ function rememberApproved(ticketId, h) {
     if (!t.approvedCalls.includes(h)) t.approvedCalls.push(h);
     if (t.approvedCalls.length > 100) t.approvedCalls = t.approvedCalls.slice(-100);
     store.persist();
+    store.flush();   // 审批状态变更属关键路径：崩溃后免审缓存不得与批准记录不一致
     return true;
 }
 
@@ -594,6 +595,7 @@ function expireOpen({ ticketId = '', reason = '' } = {}) {
     const at = store.nowText();
     rows.forEach(a => { a.status = 'expired'; a.expiredAt = at; a.expireReason = reason; });
     store.persist();
+    store.flush();   // fail-closed 路径：失效状态必须立即落盘，崩溃后不得残留可答复的 open 审批
     rows.forEach(a => {
         writeAudit({
             event: 'expired', outcome: 'unavailable', durationMs: 0, user: 'system',

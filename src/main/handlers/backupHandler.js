@@ -169,6 +169,7 @@ function applySnapshot(snapshots, mode) {
     });
 
     store.persist();
+    store.flush();   // 备份恢复属关键路径：整库覆盖后必须立即落盘
     return counts;
 }
 

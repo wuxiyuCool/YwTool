@@ -31,6 +31,7 @@ const PAGES = [
     { id: 'dbconfig', label: '数据库配置', domain: 'database', module: 'dbconfig' },
     { id: 'sql', label: 'SQL 工作台', domain: 'database', module: 'sqltools' },
     { id: 'etl', label: '数据集成', domain: 'database', module: 'etl' },
+    { id: 'etlBoard', label: 'ETL 看板', domain: 'database', module: 'etl' },
 
     { id: 'netsec', label: '网络安全', domain: 'security', module: 'netsec' },
     { id: 'infosec', label: '信息安全', domain: 'security', module: 'infosec' },

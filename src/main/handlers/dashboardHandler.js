@@ -17,6 +17,9 @@ function setup(ipcMain) {
             const ts = new Date(String(t.createdAt).replace(' ', 'T')).getTime();
             return !Number.isNaN(ts) && ts >= weekAgo;
         });
+
+        // 两条 query 深度不同（拦截要凑满 100 条、告警只看最新 60 条），合并会改变 blocked 计数语义，
+        // 故保持各自独立；尾部反向读取已让两条都是亚毫秒级。
         const intervened = audit.query({ type: '拦截', limit: 100 });
 
         return {

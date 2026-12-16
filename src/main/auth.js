@@ -57,6 +57,8 @@ const ADMIN_ONLY = new Set([
     'ai:writeback:save',
     // 数据集成（ETL）：批量写库与数据外流均属高危，仅管理员
     'db:etl:run', 'db:etl:tasks:save', 'db:etl:tasks:delete',
+    // ETL V2：任务化执行通道同等级别
+    'db:etl:job:create', 'db:etl:job:cancel',
     // 网络安全工作台：外发请求 / 代理 / 断点改包均属高危操作，仅管理员
     'netsec:send', 'netsec:proxy:start', 'netsec:proxy:stop', 'netsec:proxy:breakpoints', 'netsec:decision',
     'netsec:case:save', 'netsec:case:delete', 'netsec:history:clear',
