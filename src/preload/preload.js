@@ -57,7 +57,7 @@ const validChannels = [
     'pcap:tool', 'pcap:ifaces', 'pcap:live:start', 'pcap:live:stop',
 
     // 安全运维 · 信息安全（哈希 / 对称加解密 / HMAC·PBKDF2 / 压缩 / RSA / JWT / 二维码）
-    'sec:hash', 'sec:cipher', 'sec:ciphers', 'sec:hmac', 'sec:pbkdf2', 'sec:codec', 'sec:rsa',
+    'sec:hash', 'sec:cipher', 'sec:ciphers', 'sec:sgdecrypt', 'sec:hmac', 'sec:pbkdf2', 'sec:codec', 'sec:rsa',
     'sec:jwt', 'sec:qr:generate', 'sec:qr:decode', 'sec:drivers',
 
     // 凭据台账（聚合查看与解密，仅系统管理员）
@@ -74,6 +74,8 @@ const validChannels = [
     // 数据集成（ETL）：库对库 / 文件对库 / 库对文件
     'db:etl:preview', 'db:etl:run', 'db:etl:pickFile',
     'db:etl:tasks:list', 'db:etl:tasks:save', 'db:etl:tasks:delete', 'db:etl:runs',
+    // 数据集成（ETL V2）：任务化运行实例（创建/取消/列表/详情）
+    'db:etl:job:create', 'db:etl:job:cancel', 'db:etl:job:list', 'db:etl:job:detail',
 
     // 数据库配置（数据库运维域）
     'dbconfig:list', 'dbconfig:detail', 'dbconfig:drivers', 'dbconfig:save',
@@ -117,7 +119,7 @@ contextBridge.exposeInMainWorld('electron', {
 
     /** 主进程主动推送（任务执行进度、告警、菜单导航、AI 流式回复） */
     on: (channel, callback) => {
-        const pushChannels = ['task:progress', 'alert:new', 'schedule:progress', 'menu:navigate', 'ai:stream', 'ai:step', 'data:progress', 'netsec:packet', 'netsec:breakpoint', 'terminal:data', 'terminal:exit', 'ai:approval', 'pcap:live', 'agent:updated'];
+        const pushChannels = ['task:progress', 'alert:new', 'schedule:progress', 'menu:navigate', 'ai:stream', 'ai:step', 'data:progress', 'netsec:packet', 'netsec:breakpoint', 'terminal:data', 'terminal:exit', 'ai:approval', 'pcap:live', 'agent:updated', 'etl:job:updated'];
         if (!pushChannels.includes(channel)) return () => {};
         const listener = (event, payload) => callback(payload);
         ipcRenderer.on(channel, listener);

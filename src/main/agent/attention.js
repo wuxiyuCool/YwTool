@@ -16,6 +16,9 @@ const reporter = require('./reporter');
 const writeback = require('./writeback');
 // P1：审批分级/canonical hash 的唯一实现（不构成循环：approval 只依赖 store/auditLogger）
 const approval = require('./approval');
+// P3：会话事件日志 + steer 队列（loopV2 关闭时保持原路径）
+const session = require('../runtime/session');
+const loopRuntime = require('../runtime/loop');
 
 const listAttention = (status) => store.list('aiAttention')
     .filter(a => !status || a.status === status).slice(-100).reverse();
@@ -41,6 +44,10 @@ async function answerAttention(id, { text, approved } = {}, user = '-') {
     if (a.status === 'expired') return { ok: false, message: '该审批已失效（配置或工单状态已变更），无需答复；如需执行请重新发起' };
     if (a.status !== 'open') return { ok: false, message: '事项不存在或已处理' };
     const t = store.find('aiTickets', a.ticketId);
+    if (a.kind === 'writeback_failed' && t && t.status === 'open' && !reporter.canReview(t, ledger.latestReport(t))) {
+        audit.write({ type: '操作', user, detail: `AI 工单「${t.title}」回写重试被拒绝：报告缺少可核验证据`, result: 'failed' });
+        return { ok: false, message: '当前报告未通过证据复核，不能重试回写，请先重新核查' };
+    }
     a.status = 'answered';
     a.answer = (a.kind === 'approval' || a.kind === 'budget') ? (approved ? '批准' : '拒绝') : String(text || '').slice(0, 2000);
     a.answeredBy = user;
@@ -70,7 +77,11 @@ async function answerAttention(id, { text, approved } = {}, user = '-') {
                 }
             }
             const action = a.action && a.action.name ? `\n待执行动作：${a.action.name} ${JSON.stringify(a.action.args || {}).slice(0, 500)}（已获批准，直接执行该动作后继续）` : '';
-            t.dialog.push({ role: 'user', content: `人工审批结果：${approved ? '批准' : '拒绝'}「${a.question}」。${action}\n据此继续处理。` });
+            const approvalText = `人工审批结果：${approved ? '批准' : '拒绝'}「${a.question}」。${action}\n据此继续处理。`;
+            if (session.isEnabled()) {
+                session.append(t, { type: 'message', role: 'user', content: approvalText });
+                loopRuntime.enqueueSteer(t, approvalText);   // D5：下一 step 边界由 worker 消费
+            } else t.dialog.push({ role: 'user', content: approvalText });
             t.recoveryNote = dispatcher.continuationNote(t, '审批答复·接续执行');
             t.pendingRun = true;
             t.queuedAt = Date.now();
@@ -102,7 +113,10 @@ async function answerAttention(id, { text, approved } = {}, user = '-') {
         t.interventions = (t.interventions || 0) + 1;
         t.budget.maxRounds = Math.max(t.budget.maxRounds, t.roundsUsed || 0) + INTERVENTION_EXTRA_ROUNDS;
         audit.write({ type: '操作', user, detail: `人工干预 AI 工单「${t.title}」（第 ${t.interventions} 次）：预算 +${INTERVENTION_EXTRA_ROUNDS} 轮 → ${t.budget.maxRounds}，回答：${answer.slice(0, 80)}`, result: 'success' });
-        t.dialog.push({ role: 'user', content: `人工回答：${answer}` });
+        if (session.isEnabled()) {
+            session.append(t, { type: 'message', role: 'user', content: `人工回答：${answer}` });
+            loopRuntime.enqueueSteer(t, `人工回答：${answer}`);
+        } else t.dialog.push({ role: 'user', content: `人工回答：${answer}` });
         await assessment.reviseTicketOnIntervention(t, answer);
         t.recoveryNote = dispatcher.continuationNote(t, '人工干预·接续执行');
         t.pendingRun = true;
@@ -120,6 +134,11 @@ async function acceptTicket(id, user = '-') {
     if (!t) return { ok: false, message: '工单不存在' };
     if (t.status !== 'open') return { ok: false, message: '工单已结束' };
     if (ledger.stageOf(t) !== 'person/review') return { ok: false, message: '仅「待人工验收」的工单可验收' };
+    // 旧版本可能把未核验的降级报告标为 ready；验收、回写前复核同一份证据。
+    if (!reporter.canReview(t, ledger.latestReport(t))) {
+        audit.write({ type: '操作', user, detail: `人工验收 AI 工单「${t.title}」被拒绝：报告缺少可核验证据`, result: 'failed' });
+        return { ok: false, message: '报告缺少可核验的执行证据，请重新提交报告或补充核查后再验收' };
+    }
     audit.write({ type: '操作', user, detail: `人工验收 AI 工单「${t.title}」`, result: 'success' });
     const wb = writeback.getWriteback();
     if (!wb.enabled) {

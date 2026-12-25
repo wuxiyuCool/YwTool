@@ -1,18 +1,38 @@
 /**
  * 主机管理页
- * 数据流：hosts:list（列表） / hosts:save（新增·编辑） / hosts:delete / hosts:test（SSH 连接测试）
+ * ------------------------------------------------------------------
+ * 界面层级（改这页前先读 kit/blocks.js 的层级规则）：
+ *   L1 页头   —— 标题 + 唯一的主动作「添加主机」
+ *   L2 概览   —— 4 个数字：总数 / 在线 / 离线 / 未探测
+ *   L3 主列表 —— 5 列扫视区：主机、地址、登录、状态、最近连接
+ *   L4 抽屉   —— 点行进入编辑，不遮挡列表，可连续点不同行对比
+ *   L5 确认   —— 删除的最后一道闸
+ *
+ * 数据流：hosts:list / hosts:save / hosts:delete / hosts:test
+ *
+ * 与旧版的差异（功能一项不少）：
+ *   - 居中弹窗 → 右侧抽屉：编辑时列表仍在，可逐行切换
+ *   - 模块级 let（hosts/editingId/keyword）→ mount 闭包 + scope，切页即销毁
+ *   - window.confirm → kit confirm（修 Electron 焦点丢失）
+ *   - 12 处 querySelector 赋值 → form 声明式按 name 填充
+ *   - 表格三态手写 → table 组件
  */
 import { api, demoMode } from '../api.js';
-import { esc, toast, demoBanner, emptyRow, loadingRow, shortTime, applyReadonly } from '../ui.js';
+import { toast, demoBanner, applyReadonly, guardWrite } from '../ui.js';
+import {
+    createScope, resource, table, form, drawer, statusOf, tag, esc, escOr,
+    stats, toolbar, searchBox, notice, shortTime, confirm as askConfirm
+} from '../kit/index.js';
 
-let hosts = [];
-let editingId = null;
-let keyword = '';
+const MODULE = 'hosts';
 
-const statusBadge = s =>
-    s === 'online' ? '<span class="badge green">在线</span>'
-    : s === 'offline' ? '<span class="badge red">离线</span>'
-    : '<span class="badge gray">未探测</span>';
+/** 状态语义表：形状 + 文字 + 颜色三重编码（色盲下靠形状与文字区分） */
+const HOST_STATUS = {
+    online:  ['ok', '在线'],
+    offline: ['danger', '离线'],
+    probing: ['info', '探测中'],
+    failed:  ['danger', '探测失败']
+};
 
 /** H3C 堡垒机用户名：堡垒机账号/目标主机IP/目标账号 */
 const parseH3cUser = user => {
@@ -20,327 +40,401 @@ const parseH3cUser = user => {
     return m ? { bastionUser: m[1], targetIp: m[2], targetUser: m[3] } : null;
 };
 
-function rowHtml(h) {
-    return `
-    <tr data-id="${esc(h.id)}">
-        <td><input type="checkbox" class="row-check" style="accent-color:var(--primary)"></td>
-        <td><strong>${esc(h.name)}</strong>${h.template === 'h3c' ? ' <span class="badge blue">堡垒机</span>' : ''}</td>
-        <td class="mono">${esc(h.ip)}:${esc(h.port)}</td>
-        <td>${esc(h.user)}</td>
-        <td>${h.authType === 'password' ? `<span class="badge gray">密码</span>${h.hasPassword === false ? ' <span class="badge red">未设密码</span>' : ''}` : '<span class="badge blue">密钥</span>'}</td>
-        <td>${(h.tags || []).map(t => `<span class="badge gray">${esc(t)}</span>`).join(' ')}</td>
-        <td class="status-cell">${statusBadge(h.status)}</td>
-        <td class="muted">${esc(shortTime(h.lastConnectedAt))}</td>
-        <td style="white-space:nowrap">
-            <button class="btn-link" data-act="test" data-write>测试连接</button>
-            <button class="btn-link" data-act="edit" data-write>编辑</button>
-            <button class="btn-link danger" data-act="delete" data-write>删除</button>
-        </td>
-    </tr>`;
-}
-
-function bodyHtml() {
-    const kw = keyword.toLowerCase();
-    const rows = hosts.filter(h => !kw || h.name.toLowerCase().includes(kw) || h.ip.includes(kw));
-    return rows.length ? rows.map(rowHtml).join('') : emptyRow(9, keyword ? '未找到匹配的主机' : '暂无主机，点击右上角「添加主机」');
-}
+const isH3cHost = h => !!(h && (h.template === 'h3c' || h.legacyAlgos));
 
 export function render() {
     return `
     ${demoBanner(demoMode)}
-    <div class="card">
-        <div class="toolbar">
-            <input class="input" id="host-search" placeholder="搜索主机名 / IP..." style="width:220px">
-            <button class="btn btn-ghost btn-sm" id="btn-refresh">刷新状态</button>
-            <div class="spacer"></div>
-            <button class="btn btn-primary" id="btn-add-host" data-write>+ 添加主机</button>
-        </div>
-        <div class="table-wrap">
-            <table class="table">
-                <thead>
-                    <tr><th style="width:36px"></th><th>主机名</th><th>IP : 端口</th><th>用户</th><th>认证</th><th>标签</th><th>状态</th><th>最近连接</th><th>操作</th></tr>
-                </thead>
-                <tbody id="host-tbody">${loadingRow(9)}</tbody>
-            </table>
-        </div>
-    </div>
-
-    <div class="modal-mask" id="host-modal">
-        <div class="modal">
-            <div class="modal-header">
-                <h3 id="host-modal-title">添加主机</h3>
-                <button class="modal-close" data-close>×</button>
+    <div class="page" id="hosts-page">
+        <div class="page-head">
+            <div class="page-head-titles">
+                <h2>主机资产</h2>
+                <p>内网主机与 SSH 连接配置 · 点击任意行可在右侧编辑</p>
             </div>
-            <div class="modal-body">
-                <div class="form-item">
-                    <label>连接模板</label>
-                    <select class="select" id="h-template" style="width:100%">
-                        <option value="plain">普通 SSH</option>
-                        <option value="h3c">H3C 堡垒机（堡垒机账号/目标主机/目标账号）</option>
-                    </select>
-                    <div class="form-hint">H3C 堡垒机登录名格式：堡垒机账号/目标主机IP/目标账号，例如 wuxy1613/10.45.34.48/tomcat</div>
-                </div>
-
-                <div class="form-row">
-                    <div class="form-item">
-                        <label>主机名</label>
-                        <input class="input" id="h-name" placeholder="app-server-03">
-                    </div>
-                    <div class="form-item" id="field-ip">
-                        <label>IP 地址</label>
-                        <input class="input" id="h-ip" placeholder="10.0.12.13">
-                    </div>
-                    <div class="form-item">
-                        <label>SSH 端口</label>
-                        <input class="input" id="h-port" type="number" value="22">
-                    </div>
-                    <div class="form-item" id="field-user">
-                        <label>登录用户</label>
-                        <input class="input" id="h-user" placeholder="root">
-                    </div>
-                </div>
-
-                <div id="h3c-fields" style="display:none">
-                    <div class="form-row">
-                        <div class="form-item">
-                            <label>堡垒机地址</label>
-                            <input class="input mono" id="h3c-bastion-ip" placeholder="10.45.60.16">
-                        </div>
-                        <div class="form-item">
-                            <label>堡垒机账号</label>
-                            <input class="input" id="h3c-bastion-user" placeholder="wuxy1613">
-                        </div>
-                    </div>
-                    <div class="form-row">
-                        <div class="form-item">
-                            <label>目标主机 IP</label>
-                            <input class="input mono" id="h3c-target-ip" placeholder="10.45.34.48">
-                        </div>
-                        <div class="form-item">
-                            <label>目标账号</label>
-                            <input class="input" id="h3c-target-user" placeholder="tomcat">
-                        </div>
-                    </div>
-                    <div class="form-hint">登录名将自动拼接为：<span class="mono" id="h3c-preview">堡垒机账号/目标主机IP/目标账号</span>；连接时自动启用 ssh-rsa / ssh-dss 旧算法兼容</div>
-                </div>
-
-                <div class="form-row">
-                    <div class="form-item">
-                        <label>认证方式</label>
-                        <select class="select" id="h-auth" style="width:100%">
-                            <option value="key">密钥认证（推荐）</option>
-                            <option value="password">密码认证</option>
-                        </select>
-                    </div>
-                    <div class="form-item">
-                        <label>标签（逗号分隔）</label>
-                        <input class="input" id="h-tags" placeholder="生产,应用">
-                    </div>
-                </div>
-
-                <div class="form-item" id="field-key">
-                    <label>私钥文件绝对路径</label>
-                    <input class="input mono" id="h-keypath" placeholder="C:\\Users\\you\\.ssh\\id_rsa">
-                    <div class="form-hint">留空则使用 ~/.ssh 下默认私钥；也可直接粘贴私钥内容（由 ssh2 解析）</div>
-                </div>
-
-                <div class="form-item" id="field-password" style="display:none">
-                    <label>登录密码</label>
-                    <input class="input" id="h-password" type="password" placeholder="留空表示不修改">
-                    <div class="form-hint">密码认证必填；使用 AES-256-GCM 加密后存储于本地库，界面不会回显明文（编辑时留空表示不修改）</div>
-                </div>
-            </div>
-            <div class="modal-footer">
-                <button class="btn btn-ghost" data-close>取消</button>
-                <button class="btn btn-primary" id="host-save">保存</button>
-            </div>
+            <div class="page-head-actions" id="hosts-head-actions"></div>
         </div>
+        <div id="hosts-stats"></div>
+        <div id="hosts-list"></div>
     </div>`;
 }
 
 export async function mount(root) {
-    const tbody = root.querySelector('#host-tbody');
-    const modal = root.querySelector('#host-modal');
-    const authSel = root.querySelector('#h-auth');
+    const scope = createScope();
+    const page = root.querySelector('#hosts-page');
 
-    const refresh = async () => {
-        try {
-            hosts = await api.hosts.list();
-            tbody.innerHTML = bodyHtml();
-        } catch (err) {
-            tbody.innerHTML = emptyRow(9, '主机列表加载失败：' + err.message);
+    /* ---------- L1 页头：唯一主动作 ---------- */
+
+    toolbar(root.querySelector('#hosts-head-actions'), {
+        right: [
+            { label: '刷新状态', onClick: () => probeAll(), title: '并发探测全部主机的 SSH 连通性' },
+            { label: '+ 添加主机', primary: true, write: true, onClick: () => openEditor(null) }
+        ]
+    });
+
+    /* ---------- L2 概览：最多 4 个数字 ---------- */
+
+    const overview = stats(root.querySelector('#hosts-stats'), [
+        { key: 'total',   label: '主机总数' },
+        { key: 'online',  label: '在线',     tone: 'ok' },
+        { key: 'offline', label: '离线',     tone: 'danger' },
+        { key: 'unknown', label: '未探测',   tone: 'accent' }
+    ]);
+
+    /* ---------- L3 主列表 ---------- */
+
+    const listHost = root.querySelector('#hosts-list');
+    let keyword = '';
+
+    const list = resource(() => api.hosts.list());
+    scope.defer(() => list.dispose());
+
+    const visibleRows = () => {
+        const rows = list.data || [];
+        const kw = keyword.toLowerCase();
+        if (!kw) return rows;
+        return rows.filter(h => String(h.name || '').toLowerCase().includes(kw) || String(h.ip || '').includes(kw));
+    };
+
+    // 筛选条：属于列表，不属于页头动作
+    const filterBar = document.createElement('div');
+    filterBar.className = 'kt-toolbar';
+    listHost.appendChild(filterBar);
+    const search = searchBox(filterBar, {
+        placeholder: '搜索主机名 / IP…',
+        width: 240,
+        onInput: v => {
+            // 防抖 120ms：100+ 主机时每次击键都重绘，加节流避免卡顿
+            clearTimeout(search._debounce);
+            search._debounce = setTimeout(() => { keyword = v; paint(); }, 120);
         }
-    };
-
-    const templateSel = root.querySelector('#h-template');
-
-    const openModal = (host) => {
-        editingId = host ? host.id : null;
-        root.querySelector('#host-modal-title').textContent = host ? `编辑主机 · ${host.name}` : '添加主机';
-        root.querySelector('#h-name').value = host ? host.name : '';
-        root.querySelector('#h-port').value = host ? host.port : 22;
-        root.querySelector('#h-tags').value = host ? (host.tags || []).join(',') : '';
-        authSel.value = host ? host.authType : 'key';
-        root.querySelector('#h-keypath').value = host ? (host.keyPath || '') : '';
-        root.querySelector('#h-password').value = '';
-
-        const isH3c = !!(host && (host.template === 'h3c' || host.legacyAlgos));
-        templateSel.value = isH3c ? 'h3c' : 'plain';
-        const parts = isH3c ? parseH3cUser(host.user) : null;
-        root.querySelector('#h3c-bastion-ip').value = isH3c ? host.ip : '';
-        root.querySelector('#h3c-bastion-user').value = parts ? parts.bastionUser : '';
-        root.querySelector('#h3c-target-ip').value = parts ? parts.targetIp : '';
-        root.querySelector('#h3c-target-user').value = parts ? parts.targetUser : '';
-        root.querySelector('#h-ip').value = host ? host.ip : '';
-        root.querySelector('#h-user').value = host ? host.user : '';
-
-        toggleTemplate();
-        toggleAuth();
-        modal.classList.add('open');
-    };
-
-    const toggleAuth = () => {
-        const isPwd = authSel.value === 'password';
-        root.querySelector('#field-password').style.display = isPwd ? '' : 'none';
-        root.querySelector('#field-key').style.display = isPwd ? 'none' : '';
-    };
-
-    const updateH3cPreview = () => {
-        const bu = root.querySelector('#h3c-bastion-user').value.trim();
-        const ti = root.querySelector('#h3c-target-ip').value.trim();
-        const tu = root.querySelector('#h3c-target-user').value.trim();
-        root.querySelector('#h3c-preview').textContent = [bu, ti, tu].filter(Boolean).join('/') || '堡垒机账号/目标主机IP/目标账号';
-    };
-
-    const toggleTemplate = () => {
-        const isH3c = templateSel.value === 'h3c';
-        root.querySelector('#h3c-fields').style.display = isH3c ? '' : 'none';
-        root.querySelector('#field-ip').style.display = isH3c ? 'none' : '';
-        root.querySelector('#field-user').style.display = isH3c ? 'none' : '';
-        toggleAuth();
-        updateH3cPreview();
-    };
-
-    templateSel.addEventListener('change', () => {
-        // 新建堡垒机主机默认密码认证（堡垒机通常为账号口令登录），编辑时保留原认证方式
-        if (templateSel.value === 'h3c' && !editingId) authSel.value = 'password';
-        toggleTemplate();
     });
-    ['#h3c-bastion-user', '#h3c-target-ip', '#h3c-target-user'].forEach(sel =>
-        root.querySelector(sel).addEventListener('input', updateH3cPreview));
-    authSel.addEventListener('change', toggleAuth);
-    root.querySelector('#btn-add-host').addEventListener('click', () => openModal(null));
-    modal.querySelectorAll('[data-close]').forEach(el => el.addEventListener('click', () => modal.classList.remove('open')));
+    scope.defer(() => search.destroy());
 
-    root.querySelector('#host-search').addEventListener('input', e => {
-        keyword = e.target.value.trim();
-        tbody.innerHTML = bodyHtml();
-    });
-
-    // 保存（新增 / 编辑 → hosts:save）
-    root.querySelector('#host-save').addEventListener('click', async () => {
-        const isH3c = templateSel.value === 'h3c';
-        let ip = root.querySelector('#h-ip').value.trim();
-        let user = root.querySelector('#h-user').value.trim();
-        let name = root.querySelector('#h-name').value.trim();
-
-        if (isH3c) {
-            const bastionIp = root.querySelector('#h3c-bastion-ip').value.trim();
-            const bastionUser = root.querySelector('#h3c-bastion-user').value.trim();
-            const targetIp = root.querySelector('#h3c-target-ip').value.trim();
-            const targetUser = root.querySelector('#h3c-target-user').value.trim();
-            if (!bastionIp || !bastionUser || !targetIp || !targetUser) {
-                toast('堡垒机地址、堡垒机账号、目标主机 IP、目标账号均为必填', 'warn'); return;
+    const grid = table(listHost, {
+        rowKey: 'id',
+        onRowClick: row => openEditor(row),
+        empty: '暂无主机，点击右上角「添加主机」',
+        columns: [
+            {
+                key: 'name',
+                label: '主机',
+                render: h => `
+                    <div class="kt-cell-main">
+                        <strong>${esc(h.name)}</strong>
+                        ${isH3cHost(h) ? tag('堡垒机', 'info') : ''}
+                    </div>
+                    ${(h.tags || []).length ? `<div class="kt-cell-sub">${(h.tags || []).map(t => tag(t)).join(' ')}</div>` : ''}`
+            },
+            {
+                key: 'ip',
+                label: '地址',
+                mono: true,
+                nowrap: true,
+                render: h => esc(`${h.ip}:${h.port || 22}`)
+            },
+            {
+                key: 'user',
+                label: '登录',
+                render: h => `
+                    <div class="kt-cell-main mono">${esc(h.user)}</div>
+                    <div class="kt-cell-sub">
+                        ${h.authType === 'password' ? tag('密码') : tag('密钥', 'info')}
+                        ${h.authType === 'password' && h.hasPassword === false ? tag('未设密码', 'danger') : ''}
+                    </div>`
+            },
+            {
+                key: 'status',
+                label: '状态',
+                nowrap: true,
+                render: h => statusOf(h.status, HOST_STATUS, ['neutral', '未探测'])
+            },
+            {
+                key: 'lastConnectedAt',
+                label: '最近连接',
+                nowrap: true,
+                render: h => `<span class="kt-cell-sub">${escOr(shortTime(h.lastConnectedAt))}</span>`
             }
-            ip = bastionIp;
-            user = `${bastionUser}/${targetIp}/${targetUser}`;
-            if (!name) name = `H3C-${targetIp}-${targetUser}`;
+        ],
+        actions: [
+            {
+                key: 'test',
+                label: '测试',
+                busyText: '连接中…',
+                guard: () => guardWrite('测试连接', MODULE),
+                run: async row => {
+                    let res = null;
+                    try { res = await api.hosts.test(row.id); }
+                    catch (err) { toast(`${row.name}：${err.message || '连接测试失败'}`, 'danger'); return; }
+                    toast(`${row.name}：${(res && res.message) || (res && res.ok ? '连接成功' : '连接失败')}`,
+                        res && res.ok ? 'success' : 'danger');
+                    await list.load();
+                }
+            },
+            {
+                key: 'edit',
+                label: '编辑',
+                guard: () => guardWrite('编辑主机', MODULE),
+                run: row => { openEditor(row); }
+            },
+            {
+                key: 'copy',
+                label: '复制新增',
+                run: row => openEditor(row, true)
+            },
+            {
+                key: 'delete',
+                label: '删除',
+                danger: true,
+                confirm: row => `删除主机「${row.name}」（${row.ip}）？`,
+                guard: () => guardWrite('删除主机', MODULE),
+                run: async row => {
+                    const res = await api.hosts.remove(row.id);
+                    if (res && res.ok) { toast('主机已删除', 'success'); await list.load(); }
+                    else toast((res && res.message) || '删除失败', 'danger');
+                }
+            }
+        ]
+    });
+    scope.defer(() => grid.destroy());
+
+    const paintOverview = () => {
+        const rows = list.data || [];
+        overview.update({
+            total: rows.length,
+            online: rows.filter(h => h.status === 'online').length,
+            offline: rows.filter(h => h.status === 'offline').length,
+            unknown: rows.filter(h => h.status !== 'online' && h.status !== 'offline').length
+        });
+    };
+
+    const paint = () => {
+        const rows = visibleRows();
+        grid.update({
+            rows,
+            loading: list.loading,
+            error: list.error,
+            empty: keyword ? `未找到匹配「${keyword}」的主机` : '暂无主机，点击右上角「添加主机」'
+        });
+        paintOverview();
+    };
+
+    scope.defer(list.subscribe(paint));
+
+    /* ---------- L4 抽屉：新增 / 编辑 ---------- */
+
+    let editingId = null;
+
+    const editor = drawer({
+        title: '添加主机',
+        width: 560,
+        onClose: () => { editingId = null; editor.clear(); }
+    });
+
+    const fields = [
+        {
+            name: 'template', label: '连接模板', type: 'select', span: 2,
+            options: [
+                { value: 'plain', label: '普通 SSH' },
+                { value: 'h3c', label: 'H3C 堡垒机（堡垒机账号/目标主机/目标账号）' }
+            ],
+            hint: 'H3C 堡垒机登录名格式：堡垒机账号/目标主机IP/目标账号，例如 wuxy1613/10.45.34.48/tomcat'
+        },
+        { name: 'name', label: '主机名', placeholder: 'app-server-03',
+          // 堡垒机模板下名字可留空（保存时自动生成 H3C-目标IP-目标账号）
+          validate: (v, d) => (d.template === 'h3c' || v ? true : '主机名为必填') },
+        { name: 'port', label: 'SSH 端口', type: 'number', default: 22, min: 1, max: 65535 },
+        {
+            name: 'ip', label: 'IP 地址', mono: true, placeholder: '10.0.12.13',
+            validate: (v, d) => (d.template === 'h3c' || v ? true : 'IP 地址为必填')
+        },
+        {
+            name: 'user', label: '登录用户', placeholder: 'root',
+            validate: (v, d) => (d.template === 'h3c' || v ? true : '登录用户为必填')
+        },
+        // —— H3C 堡垒机专属（模板切到 h3c 时才显示）——
+        {
+            name: 'bastionIp', label: '堡垒机地址', mono: true, placeholder: '10.45.60.16',
+            validate: (v, d) => (d.template !== 'h3c' || v ? true : '堡垒机地址为必填')
+        },
+        {
+            name: 'bastionUser', label: '堡垒机账号', placeholder: 'wuxy1613',
+            validate: (v, d) => (d.template !== 'h3c' || v ? true : '堡垒机账号为必填')
+        },
+        {
+            name: 'targetIp', label: '目标主机 IP', mono: true, placeholder: '10.45.34.48',
+            validate: (v, d) => (d.template !== 'h3c' || v ? true : '目标主机 IP 为必填')
+        },
+        {
+            name: 'targetUser', label: '目标账号', placeholder: 'tomcat',
+            validate: (v, d) => (d.template !== 'h3c' || v ? true : '目标账号为必填')
+        },
+        // —— 认证 ——
+        {
+            name: 'authType', label: '认证方式', type: 'select',
+            options: [
+                { value: 'key', label: '密钥认证（推荐）' },
+                { value: 'password', label: '密码认证' }
+            ]
+        },
+        { name: 'tags', label: '标签（逗号分隔）', placeholder: '生产,应用' },
+        {
+            name: 'keyPath', label: '私钥文件绝对路径', mono: true, span: 2,
+            placeholder: 'C:\\Users\\you\\.ssh\\id_rsa',
+            hint: '留空则使用 ~/.ssh 下默认私钥；也可直接粘贴私钥内容（由 ssh2 解析）'
+        },
+        {
+            name: 'password', label: '登录密码', type: 'password', span: 2,
+            placeholder: '新增时请填写密码，编辑时留空不修改',
+            hint: '密码认证必填；使用 AES-256-GCM 加密后存储于本地库，界面不会回显明文（编辑时留空表示不修改）',
+            validate: (v, d) => (editingId || d.authType !== 'password' || v ? true : '密码认证需填写登录密码')
+        }
+    ];
+
+    const f = form(editor.body, { fields, columns: 2, onChange: (values, name) => {
+        if (name === 'template') syncTemplate(values.template);
+        else if (name === 'authType') syncAuth(values.authType);
+        if (['bastionUser', 'targetIp', 'targetUser', 'template'].includes(name)) syncPreview();
+    } });
+
+    const preview = notice(editor.body, { tone: 'info', text: '' });
+    preview.el.hidden = true;
+
+    const syncTemplate = tpl => {
+        const isH3c = tpl === 'h3c';
+        ['bastionIp', 'bastionUser', 'targetIp', 'targetUser'].forEach(n => f.show(n, isH3c));
+        f.show('ip', !isH3c);
+        f.show('user', !isH3c);
+        preview.el.hidden = !isH3c;
+    };
+
+    const syncAuth = auth => {
+        const isPwd = auth === 'password';
+        f.show('password', isPwd);
+        f.show('keyPath', !isPwd);
+    };
+
+    const syncPreview = () => {
+        const v = f.values();
+        const joined = [v.bastionUser, v.targetIp, v.targetUser].map(s => String(s || '').trim()).filter(Boolean).join('/');
+        preview.setText(`登录名将自动拼接为：${joined || '堡垒机账号/目标主机IP/目标账号'}；连接时自动启用 ssh-rsa / ssh-dss 旧算法兼容`);
+    };
+
+    const openEditor = async (host, copy = false) => {
+        if (!guardWrite(host && !copy ? '编辑主机' : '添加主机', MODULE)) return;
+        // 正在编辑且有未保存修改时点另一行：先确认，避免静默丢改动
+        if (editor.isOpen && editor.dirty) {
+            const ok = await askConfirm({
+                message: '当前修改尚未保存，切换主机将丢弃这些修改。',
+                danger: true,
+                confirmText: '放弃修改'
+            });
+            if (!ok) return;
         }
 
+        editingId = host && !copy ? host.id : null;
+        editor.clear();
+        editor.body.appendChild(f.el);
+        editor.body.appendChild(preview.el);
+
+        const isH3c = isH3cHost(host);
+        const parts = isH3c ? parseH3cUser(host.user) : null;
+        f.setValues({
+            template: isH3c ? 'h3c' : 'plain',
+            name: copy ? host.name + '（副本）' : host ? host.name : '',
+            port: host ? host.port : 22,
+            ip: host ? host.ip : '',
+            user: host ? host.user : '',
+            bastionIp: isH3c ? host.ip : '',
+            bastionUser: parts ? parts.bastionUser : '',
+            targetIp: parts ? parts.targetIp : '',
+            targetUser: parts ? parts.targetUser : '',
+            authType: host ? host.authType : (isH3c ? 'password' : 'key'),
+            tags: host ? (host.tags || []).join(',') : '',
+            keyPath: host ? (host.keyPath || '') : '',
+            password: ''
+        }, { reset: true });
+
+        syncTemplate(f.get('template'));
+        syncAuth(f.get('authType'));
+        syncPreview();
+        editor.setTitle(copy ? '复制新增 · ' + host.name : host ? `编辑主机 · ${host.name}` : '添加主机', host ? `${host.ip}:${host.port || 22}` : '');
+        editor.setDirty(false);
+        editor.setFooter([
+            { label: '取消', onClick: () => editor.requestClose() },
+            { label: '保存', primary: true, busyText: '保存中…', onClick: save }
+        ]);
+        editor.open();
+    };
+
+    const save = async () => {
+        const { ok, errors, data } = f.validate();
+        if (!ok) { toast(errors[0].message, 'warn'); return; }
+
+        const isH3c = data.template === 'h3c';
         const payload = {
             id: editingId || undefined,
-            name,
+            name: data.name,
             template: isH3c ? 'h3c' : 'plain',
             legacyAlgos: isH3c,
-            ip,
-            port: parseInt(root.querySelector('#h-port').value, 10) || 22,
-            user,
-            authType: authSel.value,
-            keyPath: root.querySelector('#h-keypath').value.trim(),
-            tags: root.querySelector('#h-tags').value.split(/[,，]/).map(s => s.trim()).filter(Boolean),
-            password: root.querySelector('#h-password').value
+            ip: isH3c ? data.bastionIp : data.ip,
+            port: data.port || 22,
+            user: isH3c ? `${data.bastionUser}/${data.targetIp}/${data.targetUser}` : data.user,
+            authType: data.authType,
+            keyPath: data.keyPath,
+            tags: String(data.tags || '').split(/[,，]/).map(s => s.trim()).filter(Boolean),
+            password: data.password
         };
-        if (!payload.name || !payload.ip || !payload.user) { toast('主机名、IP、登录用户均为必填', 'warn'); return; }
-        if (!editingId && payload.authType === 'password' && !payload.password) {
-            toast('密码认证需填写登录密码（保存后密码不会回显，编辑时留空表示不修改）', 'warn'); return;
-        }
+        // 堡垒机主机没填名字时给一个可读默认值（与旧版一致）
+        if (!payload.name && isH3c) payload.name = `H3C-${data.targetIp}-${data.targetUser}`;
 
         const res = await api.hosts.save(payload);
         if (res && res.id) {
             toast(editingId ? '主机已更新' : '主机已添加', 'success');
-            modal.classList.remove('open');
-            await refresh();
+            editor.setDirty(false);
+            editor.requestClose();
+            await list.load();
         } else {
             toast((res && res.message) || '保存失败', 'danger');
         }
-    });
+    };
 
-    // 刷新状态：并发连接测试（限 6 路，结果逐个回填行），比逐台串行快数倍
-    root.querySelector('#btn-refresh').addEventListener('click', async (e) => {
-        const btn = e.currentTarget;
-        btn.disabled = true;
-        btn.textContent = '探测中...';
-        try {
-            const queue = [...hosts];
-            const worker = async () => {
-                while (queue.length) {
-                    const host = queue.shift();
-                    const cell = tbody.querySelector(`tr[data-id="${host.id}"] .status-cell`);
-                    if (cell) cell.innerHTML = '<span class="badge gray">探测中</span>';
-                    let res = null;
-                    try { res = await api.hosts.test(host.id); } catch (err) { /* 单台失败不阻塞其余 */ }
-                    const row = tbody.querySelector(`tr[data-id="${host.id}"] .status-cell`);
-                    if (row) row.innerHTML = res && res.host ? statusBadge(res.host.status) : '<span class="badge red">探测失败</span>';
-                }
-            };
-            await Promise.all(Array.from({ length: Math.min(6, hosts.length) }, worker));
-            await refresh();
-            toast('主机状态探测完成', 'success');
-        } finally {
-            btn.disabled = false;
-            btn.textContent = '刷新状态';
-        }
-    });
+    scope.defer(() => editor.destroy());
 
-    // 行内操作
-    tbody.addEventListener('click', async e => {
-        const btn = e.target.closest('[data-act]');
-        if (!btn) return;
-        const id = btn.closest('tr').dataset.id;
-        const host = hosts.find(h => h.id === id);
-        const act = btn.dataset.act;
+    /* ---------- 并发探测：6 路，逐行回填 ---------- */
 
-        if (act === 'edit') {
-            openModal(host);
-        } else if (act === 'delete') {
-            if (!confirm(`确认删除主机 ${host.name}（${host.ip}）？`)) return;
-            const res = await api.hosts.remove(id);
-            if (res && res.ok) { toast('主机已删除', 'success'); await refresh(); }
-            else toast('删除失败', 'danger');
-        } else if (act === 'test') {
-            btn.textContent = '连接中...';
-            try {
-                const res = await api.hosts.test(id);
-                toast(`${host.name}：${res.message || (res.ok ? '连接成功' : '连接失败')}`, res.ok ? 'success' : 'danger');
-            } catch (err) {
-                toast(`${host.name}：${err.message || '连接测试失败'}`, 'danger');
-            } finally {
-                btn.textContent = '测试连接';
+    let probing = false;
+    const probeAll = async () => {
+        if (probing) { toast('正在探测中，请稍候', 'info'); return; }
+        const rows = list.data || [];
+        if (!rows.length) { toast('没有可探测的主机', 'info'); return; }
+        if (!guardWrite('刷新主机状态', MODULE)) return;
+
+        probing = true;
+        const queue = [...rows];
+        const worker = async () => {
+            while (queue.length && !scope.isDisposed()) {
+                const host = queue.shift();
+                grid.patchRow(host.id, { status: 'probing' });
+                let res = null;
+                try { res = await api.hosts.test(host.id); } catch (err) { /* 单台失败不阻塞其余 */ }
+                grid.patchRow(host.id, {
+                    status: res && res.host ? res.host.status : 'failed',
+                    lastConnectedAt: (res && res.host && res.host.lastConnectedAt) || host.lastConnectedAt
+                });
             }
-            await refresh();
+        };
+        try {
+            await Promise.all(Array.from({ length: Math.min(6, rows.length) }, worker));
+            if (!scope.isDisposed()) {
+                await list.load();
+                toast('主机状态探测完成', 'success');
+            }
+        } finally {
+            probing = false;
         }
-    });
+    };
 
-    await refresh();
-    applyReadonly(root);
+    await list.load();
+    applyReadonly(page);
+    return () => scope.dispose();
 }

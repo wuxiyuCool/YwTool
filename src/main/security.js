@@ -6,12 +6,19 @@ const store = require('./store');
 const audit = require('./auditLogger');
 const alerts = require('./alerts');
 
+/* 正则编译缓存：规则少但 validate 调用极频繁（批量任务每台主机一次）。
+ * 原来每次调用对每条规则 new RegExp()，10 条规则 × 100 台 = 1000 次编译；缓存后编译次数 = 规则数。
+ * 非法正则同样缓存为 null，避免每次重试编译。
+ */
+const reCache = new Map();
 function compile(pattern) {
-    try {
-        return new RegExp(pattern);
-    } catch (e) {
-        return null;
+    const key = String(pattern);
+    if (!reCache.has(key)) {
+        let re = null;
+        try { re = new RegExp(key); } catch (e) { /* 非法正则按不匹配处理 */ }
+        reCache.set(key, re);
     }
+    return reCache.get(key);
 }
 
 /**

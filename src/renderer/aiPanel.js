@@ -70,7 +70,7 @@ let unsubAgentBoard = null;
 let agentSupported = false;  // 管理员是否开启了 Agent 总开关
 let agentEnabled = false;    // 当前用户本次是否启用 Agent
 let agentScope = { hostIds: [], dbIds: [], sessionIds: [] };  // 操作目标圈定（空数组 = 该类别不限制）
-let scopeData = null;        // 圈定弹层数据缓存 { hosts, dbs, terms }
+let scopeVersion = 0;
 const approvalQueue = [];    // 待审批请求队列（主进程串行等待，一般同时只有 1 个）
 let approvalCurrent = null;
 
@@ -129,17 +129,23 @@ function scrollToBottom(force = false) {
 }
 
 function paintEmpty() {
-    chatEl.innerHTML = '<div class="ai-empty">暂无会话，输入问题或点击下方快捷指令开始</div>';
+    ++historyVersion;
+    chatEl.innerHTML = `<div class="ai-empty ai-welcome">
+        <strong>从一个运维问题开始</strong>
+        <p>告诉我故障现象、发生时间和影响范围，或选择下方快捷指令。</p>
+        <span>粘贴日志前，请先移除密码和密钥。</span>
+    </div>`;
 }
 
 function appendMessage(role, text, { streaming = false } = {}) {
     const el = bubble(role, streaming ? '' : text, { withActions: role === 'assistant' && !streaming && hasCode(text) });
+    chatEl.querySelector('.ai-empty')?.remove();
     chatEl.appendChild(el);
     if (streaming) {
         streamingEl = el;
         streamingRaw = '';
         // 模型首包/工具调用前可能静默数秒到一分钟，先给可见反馈，避免误以为无响应
-        el.querySelector('.ai-msg-bubble').innerHTML = '<span class="muted">思考中…（Agent 模式含工具调用与网络等待，最长 60 秒）</span>';
+        el.querySelector('.ai-msg-bubble').innerHTML = '<span class="muted">思考中…（Agent 模式含工具调用与网络等待，思考型模型可能需要数分钟）</span>';
     }
     scrollToBottom(true);
     return el;
@@ -162,7 +168,9 @@ function finalizeStreaming(text) {
 
 function updateStreaming(delta) {
     if (!streamingEl) return;
-    collapseThinking(); // 首个正文 delta → 思考区自动收起为「已思考 X 秒」
+    // 兼容网关在思考阶段夹送空白 content 片段（\n / 空格）：
+    // 只有首个「非空白」正文 delta 才收起思考区，避免思考未结束就被折叠
+    if (delta && delta.trim()) collapseThinking();
     streamingRaw += delta;
     streamingEl.querySelector('.ai-msg-bubble').innerHTML = renderContent(streamingRaw) || ' ';
     scrollToBottom();
@@ -340,6 +348,8 @@ function paintContext() {
     if (!bits.length) { ctxEl.style.display = 'none'; return; }
     ctxEl.style.display = 'flex';
     ctxTextEl.textContent = bits.join(' · ');
+    ctxTextEl.title = ctxTextEl.textContent;
+    panel.querySelector('#ai-context-close').hidden = !target;
 }
 
 /** 组装随提问发送的上下文（system 消息，不落本地历史与存储） */
@@ -405,11 +415,27 @@ function paintQuick() {
 
 const usable = () => canModule('ai', 'operator');
 
+function paintActivity() {
+    sendBtn.disabled = sending;
+    sendBtn.hidden = sending;
+    stopBtn.style.display = sending ? '' : 'none';
+    panel.querySelector('#ai-compose-state').textContent = sending ? '正在生成回复…' : 'Enter 发送 · Shift+Enter 换行';
+    for (const id of ['ai-session-new','ai-new-chat','ai-sessions','ai-clear']) panel.querySelector('#' + id).disabled = sending;
+    quickEl.querySelectorAll('button').forEach(btn => { btn.disabled = sending; });
+    if (entryEl) {
+        const open = panel.classList.contains('open');
+        entryEl.classList.toggle('active', open);
+        entryEl.setAttribute('aria-expanded', String(open));
+        entryEl.querySelector('#ai-entry-state').textContent = sending ? '正在生成回复…' : open ? '收起工作台' : '打开工作台';
+    }
+}
+
 async function send() {
     const text = inputEl.value.trim();
     if (!text || sending) return;
     if (!usable()) { toast('当前账号对 AI 助手仅有查看权限，无法对话', 'warn'); return; }
 
+    ++historyVersion;
     inputEl.value = '';
     clearSteps();
     appendMessage('user', text);
@@ -417,9 +443,8 @@ async function send() {
     messages = history.concat([{ role: 'user', content: text }]);
 
     sending = true;
-    sendBtn.disabled = true;
-    sendBtn.textContent = '生成中…';
-    if (stopBtn) stopBtn.style.display = '';
+    hideSessionsPop(); hideScopePop(); hideConfirm();
+    paintActivity();
     appendMessage('assistant', '', { streaming: true });
 
     try {
@@ -459,9 +484,7 @@ async function send() {
     } finally {
         cancelPendingApprovals();
         sending = false;
-        sendBtn.disabled = false;
-        sendBtn.textContent = '发送';
-        if (stopBtn) stopBtn.style.display = 'none';
+        paintActivity();
     }
 }
 
@@ -475,18 +498,23 @@ async function stopGeneration() {
     if (stopBtn) { stopBtn.disabled = false; stopBtn.textContent = '停止'; }
 }
 
+function restoreMessages(rows) {
+    messages = (Array.isArray(rows) ? rows : []).filter(m =>
+        (m?.role === 'user' || m?.role === 'assistant') && m.content);
+    chatEl.innerHTML = '';
+    if (!messages.length) paintEmpty();
+    else messages.forEach(m => appendMessage(m.role, m.content));
+}
+
+let historyVersion = 0;
 async function loadHistory() {
+    const version = ++historyVersion;
     try {
         const res = await api.ai.chatHistory();
-        if (res && res.ok && Array.isArray(res.messages) && res.messages.length) {
-            messages = res.messages.filter(m => m && m.role && m.content);
-            chatEl.innerHTML = '';
-            messages.forEach(m => appendMessage(m.role, m.content));
-        } else {
-            messages = [];
-            paintEmpty();
-        }
+        if (version !== historyVersion || !visible) return;
+        restoreMessages(res?.ok ? res.messages : []);
     } catch (err) {
+        if (version !== historyVersion || !visible) return;
         chatEl.innerHTML = '<div class="ai-empty">历史加载失败：' + esc(err.message) + '</div>';
     }
 }
@@ -521,6 +549,7 @@ function renderSessions() {
 
 function hideSessionsPop() {
     if (sessionsPopEl) sessionsPopEl.classList.remove('open');
+    panel.querySelector('#ai-sessions').setAttribute('aria-expanded', 'false');
 }
 
 async function switchSession(id) {
@@ -528,10 +557,8 @@ async function switchSession(id) {
         const res = await api.ai.sessions.switchTo(id);
         if (res && res.ok) {
             activeSessionId = id;
-            messages = (res.messages || []).filter(m => m && m.role && m.content);
-            chatEl.innerHTML = '';
-            messages.forEach(m => appendMessage(m.role, m.content));
-            if (!messages.length) paintEmpty();
+            ++historyVersion;
+            restoreMessages(res.messages);
             renderSessions();
             hideSessionsPop();
             hideConfirm();
@@ -673,8 +700,11 @@ function toggle(force) {
     if (!panel) return;
     const open = force !== undefined ? !!force : !panel.classList.contains('open');
     panel.classList.toggle('open', open);
-    if (entryEl) entryEl.classList.toggle('active', open);
+    panel.inert = !open;
+    paintActivity();
     if (!open) {
+        hideScopePop();
+        if (visible) entryEl?.focus();
         hideSessionsPop();
         hideConfirm();
         // 收起时必须把内联宽度归零，否则会覆盖 CSS 的 width: 0
@@ -850,22 +880,21 @@ function paintScope() {
 
 function hideScopePop() {
     if (scopePopEl) scopePopEl.classList.remove('open');
+    scopeBtnEl?.setAttribute('aria-expanded', 'false');
 }
 
 async function loadScopeData() {
-    if (scopeData) return scopeData;
     const [hosts, dbs, terms] = await Promise.all([
         api.hosts.list().catch(() => []),
         api.dbConfig.list().catch(() => []),
         api.terminal.list().catch(() => ({ ok: true, sessions: [] }))
     ]);
-    scopeData = {
+    return {
         hosts: Array.isArray(hosts) ? hosts : [],
         dbs: Array.isArray(dbs) ? dbs : [],
         // 终端会话主键是 sessionId（agentExec 用它定位），统一映射到 id 供勾选
         terms: ((terms && Array.isArray(terms.sessions)) ? terms.sessions : []).map(s => ({ ...s, id: s.sessionId }))
     };
-    return scopeData;
 }
 
 function scopeGroup(title, kind, items, nameOf, subOf, emptyTip) {
@@ -885,20 +914,39 @@ function scopeGroup(title, kind, items, nameOf, subOf, emptyTip) {
 async function toggleScopePop(forceOpen) {
     if (!scopePopEl) return;
     const open = forceOpen !== undefined ? forceOpen : !scopePopEl.classList.contains('open');
-    if (!open) { scopePopEl.classList.remove('open'); return; }
-    hideSessionsPop();
+    if (!open) { hideScopePop(); return; }
+    hideConfirm(); hideSessionsPop();
+    scopeBtnEl.setAttribute('aria-expanded', 'true');
+    scopePopEl.querySelector('#ai-scope-search').oninput = null;
+    scopePopEl.querySelector('#ai-scope-search').value = '';
     scopeListEl.innerHTML = '<div class="ai-empty">加载中…</div>';
     scopePopEl.classList.add('open');
-    scopeData = null;   // 终端会话等清单会随时变化，每次打开都重新拉取
+    const version = ++scopeVersion;
     const d = await loadScopeData();
+    if (!scopePopEl.classList.contains('open') || version !== scopeVersion) return;
     const prune = (list, items) => list.filter(id => items.some(it => String(it.id) === id));
     agentScope.hostIds = prune(agentScope.hostIds, d.hosts);
     agentScope.dbIds = prune(agentScope.dbIds, d.dbs);
     agentScope.sessionIds = prune(agentScope.sessionIds, d.terms);
+    const search = scopePopEl.querySelector('#ai-scope-search');
+    search.oninput = () => renderScopeResults(d, search.value);
+    renderScopeResults(d, search.value);
+}
+
+function renderScopeResults(d, query) {
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const matches = (...fields) => {
+        const text = fields.join(' ').toLowerCase();
+        return tokens.every(token => text.includes(token));
+    };
+    const hosts = d.hosts.filter(h => matches(h.name, h.ip, h.user));
+    const dbs = d.dbs.filter(s => matches(s.name, s.host, s.dbType, s.type));
+    const terms = d.terms.filter(s => matches(s.hostName, s.currentHost, ...(s.currentIps || [])));
+    scopeListEl.scrollTop = 0;
     scopeListEl.innerHTML =
-        scopeGroup('主机（SSH）', 'hostIds', d.hosts, h => h.name, h => h.ip, '暂无纳管主机') +
-        scopeGroup('数据源（数据库）', 'dbIds', d.dbs, s => s.name, s => s.dbType || s.type || '', '暂无数据源') +
-        scopeGroup('终端会话（已打开）', 'sessionIds', d.terms, s => s.hostName, s => `${Math.round((s.idleMs || 0) / 1000)}s 前活跃`, '暂无终端会话，可在「任务执行」工作台打开');
+        scopeGroup('主机（SSH）', 'hostIds', hosts, h => h.name, h => h.ip, tokens.length ? '无匹配主机' : '暂无纳管主机') +
+        scopeGroup('数据源（数据库）', 'dbIds', dbs, s => s.name, s => s.dbType || s.type || '', tokens.length ? '无匹配数据源' : '暂无数据源') +
+        scopeGroup('终端会话（已打开）', 'sessionIds', terms, s => s.hostName, s => `${Math.round((s.idleMs || 0) / 1000)}s 前活跃`, tokens.length ? '无匹配会话' : '暂无终端会话，可在「任务执行」工作台打开');
     paintScope();
 }
 
@@ -967,7 +1015,7 @@ function bindEvents() {
     });
     if (agentSwitchEl) agentSwitchEl.addEventListener('change', () => toggleAgent(agentSwitchEl.checked));
     inputEl.addEventListener('keydown', e => {
-        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+        if (!e.isComposing && e.keyCode !== 229 && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
     });
     panel.querySelector('#ai-close').addEventListener('click', () => toggle(false));
     panel.querySelector('#ai-clear').addEventListener('click', showConfirm);
@@ -981,10 +1029,19 @@ function bindEvents() {
     const sessionsBtn = panel.querySelector('#ai-sessions');
     sessionsBtn.addEventListener('click', async e => {
         e.stopPropagation();
-        const open = !sessionsPopEl.classList.contains('open');
-        if (open) { hideConfirm(); await loadSessions(); }
-        sessionsPopEl.classList.toggle('open', open);
+        if (sessionsPopEl.classList.contains('open')) { hideSessionsPop(); return; }
+        hideScopePop(); hideConfirm();
+        sessionsPopEl.classList.add('open');
+        sessionsBtn.setAttribute('aria-expanded', 'true');
+        await loadSessions();
     });
+    panel.addEventListener('keydown', e => {
+        if (e.key !== 'Escape' || e.isComposing) return;
+        if (sessionsPopEl.classList.contains('open')) { hideSessionsPop(); sessionsBtn.focus(); }
+        else if (scopePopEl.classList.contains('open')) { hideScopePop(); scopeBtnEl.focus(); }
+        else if (confirmEl.style.display === 'flex') { hideConfirm(); panel.querySelector('#ai-clear').focus(); }
+    });
+    panel.querySelector('#ai-new-chat').addEventListener('click', createSession);
     panel.querySelector('#ai-session-new').addEventListener('click', createSession);
 
     sessionsListEl.addEventListener('click', e => {
@@ -1083,7 +1140,7 @@ function bindEvents() {
     if (typeof api.onAiStream === 'function' && !unsubStream) {
         unsubStream = api.onAiStream(payload => {
             if (!payload) return;
-            if (payload.retry) { toast('网络瞬时波动，正在自动重试…', 'warn'); return; }
+            if (payload.retry) { toast('网络瞬时波动，正在自动重试…', 'warn'); streamingRaw = ''; return; }
             if (payload.compressed) { showCompressNote(payload.compressed); return; }
             if (payload.reasoning) { updateReasoning(payload.reasoning); return; }
             if (payload.delta) updateStreaming(payload.delta);
@@ -1129,10 +1186,21 @@ function savedWidth() {
 function applyWidth(px) {
     if (!panel) return;
     panel.style.width = `${px}px`;
+    resizerEl?.setAttribute('aria-valuenow', String(Math.round(px)));
 }
 
 function bindResizer() {
     if (!resizerEl || !panel) return;
+    const limit = () => Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, (panel.parentElement?.clientWidth || MAX_WIDTH + 360) - 360));
+    resizerEl.addEventListener('keydown', e => {
+        const current = parseInt(panel.style.width, 10) || DEFAULT_WIDTH;
+        const next = { ArrowLeft:current + 20, ArrowRight:current - 20, Home:MIN_WIDTH, End:limit() }[e.key];
+        if (!Number.isFinite(next)) return;
+        e.preventDefault();
+        const width = Math.min(limit(), Math.max(MIN_WIDTH, next));
+        applyWidth(width);
+        localStorage.setItem(WIDTH_KEY, String(width));
+    });
     let dragging = false;
     const onMove = e => {
         if (!dragging) return;
@@ -1230,7 +1298,8 @@ export function init() {
     loaded = true;
     panel.classList.add('open');
     applyWidth(savedWidth());
-    if (entryEl) entryEl.classList.add('active');
+    panel.inert = false;
+    paintActivity();
     loadHistory();
     loadSessions();
 }
@@ -1240,8 +1309,10 @@ export function refresh() {
     visible = canModule('ai', 'viewer');
     if (entryEl) entryEl.style.display = visible ? '' : 'none';
     if (!visible) {
-        if (panel) panel.classList.remove('open');
+        if (panel) toggle(false);
         messages = [];
+        loaded = false;
+        if (chatEl) chatEl.innerHTML = '';
         return;
     }
     if (!panel) return;   // 尚未初始化（bootstrap 会调 init）

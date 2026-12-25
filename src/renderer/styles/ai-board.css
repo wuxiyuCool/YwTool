@@ -1,0 +1,158 @@
+/* ============================================================
+   Agent 工作台 · 视觉层
+   ------------------------------------------------------------
+   在 tokens.css / kit.css 之上叠加，只负责「三问布局」的层级与
+   窄内容适配，不承载任何业务语义。所有颜色 / 间距 / 圆角一律
+   走语义变量，不出现裸色值。
+
+   层级顺序：页头 → 状态统计 → 人工待办 → 系统健康 → 工单账本
+             → 详情 / 弹窗。窄内容下优先保住待办与工单的可读性。
+   ============================================================ */
+
+.ab-page.page {
+    container: agentboard / inline-size;
+    min-width: 0;
+    gap: var(--sp-4);
+}
+
+/* kit 的 gap 已接管卡片间距，抵消 main.css 的相邻卡片 margin */
+.ab-page > .card + .card { margin-top: 0; }
+
+/* ---------------- 页头 ---------------- */
+.ab-head.page-head {
+    align-items: flex-end;
+    padding-bottom: var(--sp-1);
+    border-bottom: 1px solid var(--line-1);
+}
+
+.ab-head .page-head-titles h2 {
+    font-size: var(--fs-18);
+    letter-spacing: -0.01em;
+}
+
+.ab-head .page-head-titles p {
+    max-width: 72ch;
+    line-height: var(--lh-normal);
+}
+
+.ab-head .page-head-actions { padding-bottom: var(--sp-1); }
+
+/* ---------------- 状态统计 ---------------- */
+.ab-stats.kt-stats {
+    grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+    margin-top: var(--sp-2);
+}
+
+.ab-stat.kt-stat {
+    padding: var(--sp-3) var(--sp-4);
+    gap: 0;
+}
+
+.ab-stat .kt-stat-value { font-size: var(--fs-18); }
+.ab-stat .kt-stat-sub { line-height: var(--lh-tight); }
+
+/* ---------------- 人工待办层级 ---------------- */
+.ab-att-order {
+    font-size: var(--fs-11);
+    color: var(--ink-3);
+    margin-bottom: var(--sp-3);
+    line-height: var(--lh-normal);
+}
+
+.ab-att-item {
+    border: 1px solid var(--line-1);
+    border-left: 3px solid var(--warn-solid);
+    border-radius: var(--r-md);
+    padding: var(--sp-3) var(--sp-4);
+    margin-bottom: var(--sp-2);
+    background: var(--warn-soft);
+}
+
+.ab-att-item:last-child { margin-bottom: 0; }
+
+.ab-att-item.ab-att-priority { border-left-color: var(--danger-solid); }
+
+.ab-att-flag {
+    font-size: var(--fs-11);
+    font-weight: 600;
+    color: var(--danger-text);
+    border: 1px solid transparent;
+    background: var(--danger-soft);
+    border-radius: var(--r-xs);
+    padding: 1px var(--sp-2);
+}
+
+.ab-att-head strong { min-width: 0; overflow-wrap: anywhere; }
+.ab-att-question { line-height: var(--lh-loose); }
+
+.ab-att-actions { flex-wrap: wrap; }
+.ab-att-answer { flex-wrap: wrap; }
+.ab-att-answer .textarea { min-height: 44px; }
+
+.ab-args,
+.ab-dialog pre {
+    background: var(--surface-sunken);
+    border: 1px solid var(--line-1);
+    border-radius: var(--r-sm);
+    font-variant-numeric: tabular-nums;
+}
+
+.ab-dialog.assistant pre { background: var(--ok-soft); }
+
+/* ---------------- 系统健康 / 槽位 ---------------- */
+.ab-slot {
+    border: 1px solid var(--line-1);
+    border-radius: var(--r-md);
+    background: var(--surface-1);
+}
+
+.ab-slot.idle { background: var(--surface-sunken); }
+
+/* ---------------- 工单列表 ---------------- */
+#ab-tk-table.kt-table { min-width: 880px; }
+
+#ab-tk-table .kt-cell-main { flex-wrap: wrap; }
+#ab-tk-table .kt-cell-sub { color: var(--ink-3); }
+
+/* ---------------- 详情分区 ---------------- */
+.ab-detail-sec.kt-section { gap: var(--sp-2); }
+.ab-detail-sec[data-sec] { scroll-margin-top: var(--sp-4); }
+
+.ab-detail-sec-title.kt-section-title {
+    color: var(--ink-2);
+    padding-bottom: var(--sp-1);
+    border-bottom: 1px solid var(--line-2);
+}
+
+.ab-detail-meta { line-height: var(--lh-loose); }
+.ab-kv > span { color: var(--ink-2); }
+.ab-report { background: var(--surface-1); border-radius: var(--r-md); }
+.ab-report-text { color: var(--ink-2); }
+
+/* ---------------- 窄内容适配：容器查询优先 ----------------
+   以「可用内容宽度」而非窗口宽度为准（侧栏 / AI 面板会挤占空间）。 */
+#ab-detail-modal { justify-content: flex-end; padding: 0; }
+#ab-detail-modal > .modal { height: 100%; max-height: 100%; border-radius: 0; display: flex; flex-direction: column; }
+#ab-detail-modal #ab-detail-body { flex: 1; min-height: 0; overflow: auto; }
+#ab-detail-title { overflow-wrap: anywhere; }
+#ab-detail-footer { flex-wrap: wrap; }
+
+@container agentboard (max-width: 820px) {
+    .ab-head.page-head { flex-direction: column; align-items: stretch; }
+    .ab-head .page-head-actions { justify-content: flex-start; padding-bottom: 0; }
+    .ab-stats.kt-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ab-slot-row { flex-direction: column; }
+    .ab-slot { max-width: none; }
+}
+
+@container agentboard (max-width: 480px) {
+    .ab-stats.kt-stats { grid-template-columns: minmax(0, 1fr); }
+    .ab-att-answer .textarea { min-height: 56px; }
+    .ab-detail-meta { white-space: normal; }
+}
+
+/* 浮层不受容器宽度影响，按视口兜底 */
+@media (max-width: 560px) {
+    .ab-page .modal { width: 100%; max-height: calc(100vh - 2 * var(--sp-6)); }
+    .ab-page .form-row { grid-template-columns: minmax(0, 1fr); }
+}

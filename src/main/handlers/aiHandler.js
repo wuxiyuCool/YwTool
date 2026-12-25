@@ -562,6 +562,7 @@ function setup(ipcMain) {
                 });
             }
 
+            if (controller.signal.aborted) throw Object.assign(new Error('已中止生成'), { aborted: true });
             pushHistory(user, [
                 { role: 'user', content: list[list.length - 1].content || '', at: store.nowText() },
                 { role: 'assistant', content: text, at: store.nowText() }

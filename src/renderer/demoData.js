@@ -276,6 +276,26 @@ export const demoEtlRuns = [
     }
 ];
 
+/* ETL V2 任务实例演示数据 */
+export const demoEtlJobs = [
+    {
+        runId: 'etlr_demo_01', name: 'MySQL 主机表 → Oracle 资产表',
+        status: 'done',
+        progress: { read: 1280, written: 1280, failed: 0, batches: 3, percent: 100, message: '完成' },
+        result: { ok: true, read: 1280, written: 1280, failed: 0, durationMs: 4210, errors: [] },
+        createdAt: '2026-09-18 10:22:08', startedAt: '2026-09-18 10:22:09', endedAt: '2026-09-18 10:22:13',
+        task: { source: { kind: 'db', table: 'app_host' }, target: { kind: 'db', table: 'OPS_ASSET' } }
+    },
+    {
+        runId: 'etlr_demo_02', name: '巡检结果 CSV → 业务库',
+        status: 'failed',
+        progress: { read: 96, written: 90, failed: 6, batches: 1, percent: 100, message: '字段过长' },
+        result: { ok: false, read: 96, written: 90, failed: 6, durationMs: 780, errors: [{ batch: 1, rows: 6, message: "Data too long for column 'host_name'" }] },
+        createdAt: '2026-09-17 18:03:38', startedAt: '2026-09-17 18:03:39', endedAt: '2026-09-17 18:03:40',
+        task: { source: { kind: 'file', filePath: '/data/inspect.csv' }, target: { kind: 'db', table: 'inspect_log' } }
+    }
+];
+
 export const demoAiHistory = {
     ok: true,
     messages: [

@@ -27,10 +27,36 @@
  */
 const fs = require('fs');
 const path = require('path');
-const store = require('./store');
-const audit = require('./auditLogger');
-const auth = require('./auth');
 const dbAdapters = require('./dbAdapters');
+
+/* ---------------- 进程环境自适应依赖（主进程 vs utilityProcess worker） ----------------
+ * 本文件被两种环境复用：
+ *   1. 主进程：完整能力（store 读写 / 审计 / 会话 / 文件对话框）
+ *   2. ETL worker 进程（src/main/etl/worker.js）：只执行数据搬运——连接信息由主进程
+ *      resolveTask() 展开后注入 task.source._resolvedDb / task.target._resolvedDb，
+ *      因此 worker 路径不会触达 store / audit / auth / dialog 的任何代码。
+ * 顶层 require('./store') 在 worker 内会因缺少 electron.app 而抛错，故改为懒加载：
+ * 首次调用 store()/audit()/auth() 时才加载；worker 环境下加载失败直接返回空实现。
+ */
+const lazy = (loader, fallback) => {
+    let mod = null;
+    let tried = false;
+    return () => {
+        if (!tried) {
+            tried = true;
+            try { mod = loader(); } catch (e) { mod = null; }
+        }
+        return mod || fallback;
+    };
+};
+
+const getStore = lazy(() => require('./store'), null);
+const getAudit = lazy(() => require('./auditLogger'), null);
+const getAuth = lazy(() => require('./auth'), null);
+
+/** store 安全取值：worker 环境返回 null（调用方已通过 _resolvedDb 绕开） */
+const safeStore = () => getStore();
+const safeAudit = () => getAudit();
 
 /** 源端分批读取大小 */
 const READ_BATCH = 1000;
@@ -50,9 +76,18 @@ const MAX_ERROR_DETAIL = 30;
 /** 执行记录保留条数 */
 const RUN_HISTORY_LIMIT = 50;
 
-const operator = () => (auth.getSession() || {}).username || '-';
-const now = () => store.nowText();
-const log = (detail, result = 'success') => audit.write({ type: '操作', user: operator(), detail, result });
+const operator = () => {
+    const authMod = getAuth();
+    return (authMod && authMod.getSession && authMod.getSession() || {}).username || '-';
+};
+const now = () => {
+    const s = safeStore();
+    return s ? s.nowText() : new Date().toISOString().replace('T', ' ').slice(0, 19);
+};
+const log = (detail, result = 'success') => {
+    const a = safeAudit();
+    if (a) a.write({ type: '操作', user: operator(), detail, result });
+};
 
 /** 标识符白名单：字母数字 _ $ . */
 const IDENT = /^[A-Za-z0-9_$.]+$/;
@@ -99,7 +134,8 @@ const EXT_FILTERS = {
 };
 
 function pickSource(sourceId, label = '数据源') {
-    const source = store.find('dbSources', sourceId);
+    const s = safeStore();
+    const source = s ? s.find('dbSources', sourceId) : null;
     if (!source) return { error: `${label}不存在` };
     if (source.enabled === false) return { error: `${label}「${source.name}」已停用，请先在「数据库配置」中启用` };
     if (!source.host || !source.user) {
@@ -135,6 +171,65 @@ function stripRowNum(res) {
         return o;
     });
     return { ...res, columns: keep, rows };
+}
+
+/**
+ * 键集分页（Keyset / Seek pagination）
+ * ------------------------------------------------------------------
+ * 相比 OFFSET 分页，深翻页不退化（无需数据库扫描全部前置行）。
+ * 返回 { sql, lastKey } 供下一批使用。
+ *
+ * @param {string} type   数据库方言 mysql | postgres | oracle
+ * @param {string} baseSql  已经带 ORDER BY 的基础 SQL
+ * @param {string[]} keyCols  排序/唯一列名数组（至少 1 个，末尾须含主键保证唯一）
+ * @param {any[]}   lastVals  上一批最后一行的 key 值（首批传 null）
+ * @param {number}  size      每批行数
+ * @returns {{ sql: string }}
+ */
+function paginateKeyset(type, baseSql, keyCols, lastVals, size) {
+    if (!lastVals || lastVals.length === 0) {
+        // 首批：直接 LIMIT/FETCH
+        if (type === 'oracle') {
+            return { sql: `SELECT * FROM (${baseSql}) WHERE ROWNUM <= ${size}` };
+        }
+        return { sql: `${baseSql} LIMIT ${size}` };
+    }
+
+    // 续批：WHERE (k1, k2, ...) > (v1, v2, ...) — 行值比较（MySQL/PG/Oracle 均支持）
+    const cols = keyCols.map(c => `${c}`).join(', ');
+    const vals = lastVals.map(v => sqlLiteral(v)).join(', ');
+    const seekCond = `(${cols}) > (${vals})`;
+
+    // 把基础 SQL 包一层，注入条件
+    const inner = baseSql.replace(/\bORDER\s+BY\b/i, (m, offset, s) => {
+        // 在 ORDER BY 之前插入 WHERE / AND
+        const before = s.slice(0, offset).toUpperCase();
+        const hasWhere = /\bWHERE\b/.test(before);
+        return (hasWhere ? ` AND ${seekCond} ` : ` WHERE ${seekCond} `) + m;
+    });
+
+    if (type === 'oracle') {
+        return { sql: `SELECT * FROM (${inner}) WHERE ROWNUM <= ${size}` };
+    }
+    return { sql: `${inner} LIMIT ${size}` };
+}
+
+/**
+ * 检测 baseSql 是否已包含 ORDER BY 且有可用的 keyCols；
+ * 若满足则返回 keyCols 数组，否则返回 null（降级到 OFFSET 分页）。
+ *
+ * @param {string}   baseSql
+ * @param {string[]} hint  用户在 options.keysetCols 显式指定的列
+ * @param {string[]} tableColumns 目标表或源表已知列名
+ * @returns {string[] | null}
+ */
+function detectKeysetCols(baseSql, hint, tableColumns) {
+    if (hint && hint.length) return hint;
+    // 自动：从 ORDER BY 子句提取首列（仅取列名，不含 ASC/DESC）
+    const m = /ORDER\s+BY\s+([\w$., ]+?)(?:\s+ASC|\s+DESC)?(?:\s*,|\s*$)/i.exec(baseSql);
+    if (!m) return null;
+    const col = m[1].trim().split(/\s+/)[0].replace(/^["'`]|["'`]$/g, '');
+    return col ? [col] : null;
 }
 
 /* ------------------------------------------------------------------
@@ -781,9 +876,15 @@ async function prepareSource(source = {}) {
     const kind = SOURCE_KINDS.includes(source.kind) ? source.kind : 'db';
 
     if (kind === 'db') {
-        const picked = pickSource(source.sourceId, '源数据源');
-        if (picked.error) return { error: picked.error };
-        const db = picked.source;
+        // V2 worker 路径：主进程已展开连接信息放入 source._resolvedDb，直接使用
+        let db;
+        if (source._resolvedDb) {
+            db = source._resolvedDb;
+        } else {
+            const picked = pickSource(source.sourceId, '源数据源');
+            if (picked.error) return { error: picked.error };
+            db = picked.source;
+        }
 
         let baseSql;
         let label = 'query';
@@ -900,6 +1001,8 @@ async function runEtl(task = {}, ctx = {}) {
     const { onProgress } = ctx;
     const user = ctx.user || operator();
     const options = task.options || {};
+    // 取消信号：worker 传入 { get cancelled() {...} }，主进程路径传入 null
+    const cancelled = () => !!(ctx.cancelSignal && ctx.cancelSignal.cancelled);
     const limit = Number(options.limit) === 0 ? Infinity
         : Math.max(1, Number(options.limit) || DEFAULT_LIMIT);
     const started = Date.now();
@@ -921,9 +1024,14 @@ async function runEtl(task = {}, ctx = {}) {
     let format = 'csv';
 
     if (targetKind === 'db') {
-        const picked = pickSource(target.sourceId, '目标数据源');
-        if (picked.error) return { ok: false, message: picked.error };
-        targetDb = picked.source;
+        // V2 worker 路径：直接使用已展开的连接信息
+        if (target._resolvedDb) {
+            targetDb = target._resolvedDb;
+        } else {
+            const picked = pickSource(target.sourceId, '目标数据源');
+            if (picked.error) return { ok: false, message: picked.error };
+            targetDb = picked.source;
+        }
         targetTable = String(target.table || '').trim();
         if (!IDENT.test(targetTable)) return { ok: false, message: '请选择合法的目标表' };
         const desc = await describeTarget(target);
@@ -1085,19 +1193,92 @@ async function runEtl(task = {}, ctx = {}) {
         // 源端读取块跟随写入批大小：否则大批次会被 1000 行/次的读取切碎，达不到设定吞吐
         const readSize = Math.max(READ_BATCH, batchSize);
         if (source.kind === 'db') {
-            for (let offset = 0; offset < limit; offset += readSize) {
-                const size = Math.min(readSize, limit - offset);
-                // eslint-disable-next-line no-await-in-loop
-                const res = stripRowNum(await sourceSession.query(paginate(source.db.type, source.baseSql, offset, size)));
-                const rows = res.rows || [];
-                // eslint-disable-next-line no-await-in-loop
-                await consume(rows);
-                report({
-                    phase: 'running', read: stats.read, written: stats.written,
-                    batches: stats.batches, message: `已读取 ${stats.read} 行`
-                });
-                if (rows.length < size) break;
-                if (errors.length && options.stopOnError !== false) break;
+            // ---- 键集分页检测 ----
+            // options.keysetCols 显式指定 or 从 ORDER BY 自动提取；失败则降级 OFFSET
+            const ksCols = detectKeysetCols(source.baseSql, options.keysetCols || [], []);
+            const useKeyset = ksCols !== null && source.db.type !== 'oracle'; // Oracle 键集需额外验证，默认走旧路径
+
+            if (useKeyset) {
+                // ---- 键集分页 + 读写流水线 ----
+                // 流水线：读取批 N+1 时，并发执行批 N 的写入
+                let lastVals = null;
+                let totalRead = 0;
+                let pendingConsume = null; // 上一批的 consume Promise
+
+                while (totalRead < limit) {
+                    if (cancelled()) {
+                        if (pendingConsume) await pendingConsume;
+                        return { ok: false, cancelled: true, message: '已取消' };
+                    }
+                    const size = Math.min(readSize, limit - totalRead);
+                    const { sql } = paginateKeyset(source.db.type, source.baseSql, ksCols, lastVals, size);
+
+                    // 读下一批（与上一批写入并发）
+                    // eslint-disable-next-line no-await-in-loop
+                    const [res] = await Promise.all([
+                        sourceSession.query(sql).then(r => stripRowNum(r)),
+                        pendingConsume || Promise.resolve()
+                    ]);
+
+                    const rows = res.rows || [];
+                    totalRead += rows.length;
+
+                    // 更新 lastVals（取最后一行的 keyCols 值）
+                    if (rows.length > 0) {
+                        const lastRow = rows[rows.length - 1];
+                        lastVals = ksCols.map(c => lastRow[c] !== undefined ? lastRow[c] : lastRow[c.toUpperCase()]);
+                    }
+
+                    // 启动本批写入（下一轮循环读取时并发进行）
+                    pendingConsume = consume(rows);
+
+                    report({
+                        phase: 'running', read: stats.read + rows.length, written: stats.written,
+                        batches: stats.batches, message: `已读取 ${stats.read + rows.length} 行（键集）`
+                    });
+
+                    if (rows.length < size) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await pendingConsume;
+                        break;
+                    }
+                    if (errors.length && options.stopOnError !== false) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await pendingConsume;
+                        break;
+                    }
+                }
+            } else {
+                // ---- 降级：OFFSET 分页 + 读写流水线 ----
+                let pendingConsume = null;
+                for (let offset = 0; offset < limit; offset += readSize) {
+                    if (cancelled()) {
+                        if (pendingConsume) await pendingConsume;
+                        return { ok: false, cancelled: true, message: '已取消' };
+                    }
+                    const size = Math.min(readSize, limit - offset);
+                    // eslint-disable-next-line no-await-in-loop
+                    const [res] = await Promise.all([
+                        sourceSession.query(paginate(source.db.type, source.baseSql, offset, size)).then(r => stripRowNum(r)),
+                        pendingConsume || Promise.resolve()
+                    ]);
+                    const rows = res.rows || [];
+                    pendingConsume = consume(rows);
+                    report({
+                        phase: 'running', read: stats.read + rows.length, written: stats.written,
+                        batches: stats.batches, message: `已读取 ${stats.read + rows.length} 行`
+                    });
+                    if (rows.length < size) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await pendingConsume;
+                        break;
+                    }
+                    if (errors.length && options.stopOnError !== false) {
+                        // eslint-disable-next-line no-await-in-loop
+                        await pendingConsume;
+                        break;
+                    }
+                }
             }
         } else {
             const rows = source.rows || [];
@@ -1170,13 +1351,15 @@ function writeBatchSize(targetDb, options, columnCount = 1) {
     return size;
 }
 
-/** 执行记录：仅保留最近 RUN_HISTORY_LIMIT 条 */
+/** 执行记录：仅保留最近 RUN_HISTORY_LIMIT 条（worker 环境无 store，跳过） */
 function recordRun(entry) {
-    const state = store.load();
+    const s = safeStore();
+    if (!s) return entry;
+    const state = s.load();
     if (!Array.isArray(state.etlRuns)) state.etlRuns = [];
-    state.etlRuns.unshift({ id: store.uid('r_'), ...entry });
+    state.etlRuns.unshift({ id: s.uid('r_'), ...entry });
     if (state.etlRuns.length > RUN_HISTORY_LIMIT) state.etlRuns.length = RUN_HISTORY_LIMIT;
-    store.persist();
+    s.persist();
     return entry;
 }
 
@@ -1184,8 +1367,14 @@ function recordRun(entry) {
  * 任务库
  * ------------------------------------------------------------------ */
 
-const listTasks = () => store.list('etlTasks');
-const listRuns = () => store.list('etlRuns');
+const listTasks = () => {
+    const s = safeStore();
+    return s ? s.list('etlTasks') : [];
+};
+const listRuns = () => {
+    const s = safeStore();
+    return s ? s.list('etlRuns') : [];
+};
 
 function saveTask(payload = {}) {
     const name = String(payload.name || '').trim();
@@ -1200,14 +1389,18 @@ function saveTask(payload = {}) {
     };
     const isNew = !data.id;
     if (isNew) data.createdAt = data.updatedAt;
-    const saved = store.upsert('etlTasks', data);
+    const s = safeStore();
+    if (!s) return { ok: false, message: '当前环境不支持任务库保存' };
+    const saved = s.upsert('etlTasks', data);
     log(`${isNew ? '新建' : '更新'}数据同步任务「${saved.name}」`);
     return { ok: true, task: saved };
 }
 
 function deleteTask(id) {
-    const task = store.find('etlTasks', id);
-    const ok = store.remove('etlTasks', id);
+    const s = safeStore();
+    if (!s) return { ok: false };
+    const task = s.find('etlTasks', id);
+    const ok = s.remove('etlTasks', id);
     if (ok && task) log(`删除数据同步任务「${task.name}」`);
     return { ok };
 }
@@ -1234,14 +1427,68 @@ async function pickFile(kind = 'open') {
     return { ok: true, filePath, fileName: path.basename(filePath), format: formatOfFile(filePath) };
 }
 
+/* ------------------------------------------------------------------
+ * resolveTask：供 V2 任务化路径使用
+ * 在主进程把 sourceId → 完整连接对象（含解密密码）展开，让 worker 收到的
+ * task 里 source.db / target.db 已是可直接连接的参数，worker 无需 require store/secrets。
+ * ------------------------------------------------------------------ */
+
+/**
+ * 把 task 中的 source/target sourceId 解析成完整连接对象（含解密密码）
+ * 返回 { ok, task } 或 { ok:false, message }
+ */
+function resolveTask(task = {}) {
+    const resolved = {
+        ...task,
+        source: task.source ? { ...task.source } : {},
+        target: task.target ? { ...task.target } : {}
+    };
+
+    let secretsMod = null;
+    try { secretsMod = require('./secrets'); } catch (e) { /* worker 环境无 secrets */ }
+
+    // 源端
+    if (resolved.source.kind === 'db' && resolved.source.sourceId) {
+        const picked = pickSource(resolved.source.sourceId, '源数据源');
+        if (picked.error) return { ok: false, message: picked.error };
+        const db = picked.source;
+        resolved.source._resolvedDb = {
+            type: db.type,
+            host: db.host,
+            port: db.port,
+            user: db.user,
+            password: secretsMod ? secretsMod.resolve('db:' + db.id, db.password) : (db.password || ''),
+            database: db.database
+        };
+    }
+
+    // 目标端
+    if (resolved.target.kind === 'db' && resolved.target.sourceId) {
+        const picked = pickSource(resolved.target.sourceId, '目标数据源');
+        if (picked.error) return { ok: false, message: picked.error };
+        const db = picked.source;
+        resolved.target._resolvedDb = {
+            type: db.type,
+            host: db.host,
+            port: db.port,
+            user: db.user,
+            password: secretsMod ? secretsMod.resolve('db:' + db.id, db.password) : (db.password || ''),
+            database: db.database
+        };
+    }
+
+    return { ok: true, task: resolved };
+}
+
 module.exports = {
     FILE_FORMATS, SOURCE_KINDS, TARGET_KINDS, MODE_LABEL, IDENT, READONLY_PREFIX,
     MAX_WRITE_BATCH, DEFAULT_LIMIT, MAX_FILE_MB, XLSX_HINT,
-    previewSource, describeTarget, runEtl,
+    previewSource, describeTarget, runEtl, resolveTask,
     listTasks, listRuns, saveTask, deleteTask, pickFile,
     // 解析与转换（供自检使用）
     parseDelimited, parseJson, parseSqlInserts, parseContent, detectDelimiter, inferType,
     transformValue, applyMapping, validateMapping, normalizeDate, decodeTextFile,
     typeCompat, typeWarningsFor, classOfDbType,
-    csvEscape, sqlLiteral, insertStatement, paginate, stripRowNum, buildBatch, writeBatchSize
+    csvEscape, sqlLiteral, insertStatement, paginate, stripRowNum, buildBatch, writeBatchSize,
+    paginateKeyset, detectKeysetCols
 };

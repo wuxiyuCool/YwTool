@@ -258,10 +258,46 @@ function seeds() {
 
 let db = null;
 
+/* ---------------- 写盘合并（固定窗口节流） ----------------
+ * persist() 原来每次都全库 JSON.stringify + 写盘 + rename，60 工单库约 28ms/次且同步阻塞主进程；
+ * 派工链路一张工单要调 ~54 次（每 step + 每条消息），纯写盘 1.5 秒。
+ * 现在 persist() 只打脏标记，100ms 固定窗口（不滑动）内合并为一次写盘，连续高频写入最坏延迟恒为 100ms。
+ * 关键路径（先落盘后执行 / 建单 / 审批落库 / 备份恢复 / 进程退出）显式调 flush() 立即同步落盘。
+ */
+const FLUSH_DELAY_MS = 100;
+let dirty = false;
+let flushTimer = null;
+
 function ensureDirs() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.mkdirSync(LOG_DIR, { recursive: true });
 }
+
+function writeNow() {
+    ensureDirs();
+    const tmp = DB_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8');
+    fs.renameSync(tmp, DB_FILE);
+    dirty = false;
+}
+
+/** 立即同步落盘；无脏数据时空操作。返回是否真的写了盘 */
+function flush() {
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    if (!dirty) return false;
+    writeNow();
+    return true;
+}
+
+/** 打脏标记并排程合并写盘（固定窗口，不滑动） */
+function persist() {
+    dirty = true;
+    if (flushTimer) return;
+    flushTimer = setTimeout(flush, FLUSH_DELAY_MS);
+}
+
+// 进程退出兜底：窗口内未落盘的脏数据不丢
+process.on('exit', () => { try { flush(); } catch (e) { /* 退出路径不抛 */ } });
 
 function load() {
     if (db) return db;
@@ -273,11 +309,11 @@ function load() {
             // 文件损坏时备份并重建种子数据
             fs.copyFileSync(DB_FILE, DB_FILE + '.broken-' + Date.now());
             db = seeds();
-            persist();
+            writeNow();   // 首次建库同步落盘：保证数据文件立刻存在
         }
     } else {
         db = seeds();
-        persist();
+        writeNow();
     }
     migrate();
     return db;
@@ -390,14 +426,7 @@ function migrate() {
         }
     });
 
-    if (changed) persist();
-}
-
-function persist() {
-    ensureDirs();
-    const tmp = DB_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8');
-    fs.renameSync(tmp, DB_FILE);
+    if (changed) writeNow();   // 迁移同步落盘：启动期一次性，不进合并窗口
 }
 
 const list = coll => load()[coll] || [];
@@ -453,7 +482,7 @@ function nextTaskId() {
 }
 
 module.exports = {
-    load, persist, list, get, set, find, upsert, remove,
+    load, persist, flush, list, get, set, find, upsert, remove,
     nextTaskId, uid, nowText, ensureDirs,
     DATA_DIR, LOG_DIR, DB_FILE
 };

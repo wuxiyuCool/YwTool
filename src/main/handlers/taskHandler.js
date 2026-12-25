@@ -40,6 +40,9 @@ function alertWrite(task, results) {
     });
 }
 
+/** 防重复触发锁：同一任务/调度 id 运行中时，runNow / 心跳不再重复投入 */
+const runningIds = new Set();
+
 async function runTask(payload) {
     const config = store.get('config');
     const { cmd, hostIds = [], scriptId = null, concurrency, timeout } = payload;
@@ -55,7 +58,12 @@ async function runTask(payload) {
     const label = script ? `[脚本] ${script.name}` : remoteCmd;
 
     // 1) 执行前安全校验
-    const check = security.validate(remoteCmd, { source: '平台' });
+    // 脚本路径必须同时校验原始脚本内容：heredoc 壳可通过黑名单，但脚本体内的危险命令不能绕过校验
+    const check = script
+        ? (security.validate(remoteCmd, { source: '平台' }).ok
+            ? security.validate(String(script.content || ''), { source: `平台脚本 ${script.name}` })
+            : security.validate(remoteCmd, { source: '平台' }))
+        : security.validate(remoteCmd, { source: '平台' });
     const taskId = store.nextTaskId();
 
     if (!check.ok) {
@@ -78,14 +86,20 @@ async function runTask(payload) {
 
     broadcast('task:progress', { taskId, phase: 'start', total: targets.length, done: 0, label });
 
-    // 3) 并发执行
-    const results = await ssh.execBatch(targets, remoteCmd, {
-        concurrency: task.concurrency,
-        timeout: task.timeout,
-        onProgress: (done, total, res) => {
-            broadcast('task:progress', { taskId, phase: 'running', total, done, host: res.hostName, status: res.status });
-        }
-    });
+    // 3) 并发执行（整体兜底超时：单台主机建连挂起不得拖死整批任务与 IPC 通道）
+    const OVERALL_TIMEOUT_MS = 5 * 60 * 1000;
+    const results = await Promise.race([
+        ssh.execBatch(targets, remoteCmd, {
+            concurrency: task.concurrency,
+            timeout: task.timeout,
+            onProgress: (done, total, res) => {
+                broadcast('task:progress', { taskId, phase: 'running', total, done, host: res.hostName, status: res.status });
+            }
+        }),
+        new Promise(resolve => setTimeout(() => resolve(
+            targets.map(h => ({ hostId: h.id, hostName: h.name, ip: h.ip, status: 'failed', error: '整批执行超时（5 分钟兜底），结果未知，须人工核查' }))
+        ), OVERALL_TIMEOUT_MS).unref())
+    ]);
 
     // 4) 回写结果与主机状态
     task.results = results;
@@ -94,11 +108,13 @@ async function runTask(payload) {
     results.forEach(r => {
         const host = store.find('hosts', r.hostId);
         if (host) {
-            host.status = r.status === 'success' ? 'online' : 'offline';
+            // 只有 SSH 连接层失败才判 offline；命令非零退出（exitCode!==0 但拿到输出）是主机在线、命令失败
+            const cmdFailedOnly = r.status === 'failed' && r.exitCode !== null && r.exitCode !== undefined;
+            host.status = r.status === 'success' || cmdFailedOnly ? 'online' : 'offline';
             host.lastConnectedAt = store.nowText();
         }
     });
-    store.persist();
+    setImmediate(() => store.persist());
 
     // 5) 审计留痕
     audit.write({
@@ -132,10 +148,19 @@ function setup(ipcMain) {
     });
 
     ipcMain.handle('tasks:run', async (e, payload) => {
+        const schedId = String((payload && payload.scheduleId) || '');
+        const lockKey = schedId || '__adhoc__' + Date.now();
+        // 防重复触发：「立即运行」与调度心跳在同一任务 id 并发时只投入一次
+        if (schedId && runningIds.has(schedId)) {
+            return { ok: false, message: '任务正在运行中，请等本次执行完成后再试' };
+        }
+        if (schedId) runningIds.add(schedId);
         try {
             return await runTask(payload);
         } catch (err) {
             return { ok: false, message: '任务执行异常：' + err.message };
+        } finally {
+            if (schedId) runningIds.delete(schedId);
         }
     });
 

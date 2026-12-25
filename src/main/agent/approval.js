@@ -405,6 +405,7 @@ function rememberApproved(ticketId, h) {
     if (!t.approvedCalls.includes(h)) t.approvedCalls.push(h);
     if (t.approvedCalls.length > 100) t.approvedCalls = t.approvedCalls.slice(-100);
     store.persist();
+    store.flush();   // 审批状态变更属关键路径：崩溃后免审缓存不得与批准记录不一致
     return true;
 }
 
@@ -506,9 +507,15 @@ async function request(payload, ctx = {}) {
         } else {
             let raw = false;
             try {
-                raw = await approver(payload);
-            } catch {
-                payload.__outcome = 'unavailable';   // 通道异常不向模型抛，fail-closed
+                const APPROVER_TIMEOUT_MS = 5 * 60 * 1000;
+                raw = await Promise.race([
+                    approver(payload),
+                    new Promise((_, reject) =>
+                        setTimeout(() => reject(Object.assign(new Error('审批等待超时'), { __approval: 'unavailable' })), APPROVER_TIMEOUT_MS)
+                    )
+                ]);
+            } catch (e) {
+                payload.__outcome = (e && e.__approval) || 'unavailable';   // 通道异常/超时不向模型抛，fail-closed
             }
             if (payload.__outcome) outcome = String(payload.__outcome);
             else if (raw === true) outcome = 'allowed-once';
@@ -594,6 +601,7 @@ function expireOpen({ ticketId = '', reason = '' } = {}) {
     const at = store.nowText();
     rows.forEach(a => { a.status = 'expired'; a.expiredAt = at; a.expireReason = reason; });
     store.persist();
+    store.flush();   // fail-closed 路径：失效状态必须立即落盘，崩溃后不得残留可答复的 open 审批
     rows.forEach(a => {
         writeAudit({
             event: 'expired', outcome: 'unavailable', durationMs: 0, user: 'system',

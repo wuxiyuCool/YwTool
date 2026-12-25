@@ -93,11 +93,14 @@ async function testOracle(source, started) {
     const oracledb = loadDriver('oracledb');
     if (!oracledb) return { ok: false, durationMs: Date.now() - started, message: DEP_HINT.oracle };
 
-    const conn = await oracledb.getConnection({
+    const connParams = {
         user: source.user,
         password: secrets.resolve('db:' + source.id, source.password),
         connectString: `${source.host}:${source.port || 1521}/${source.database}`
-    });
+    };
+    if (source.privilege === 'SYSDBA') connParams.privilege = oracledb.SYSDBA;
+    else if (source.privilege === 'SYSOPER') connParams.privilege = oracledb.SYSOPER;
+    const conn = await oracledb.getConnection(connParams);
     const result = await conn.execute('SELECT banner FROM v$version WHERE rownum = 1');
     await conn.close();
     return {
@@ -146,13 +149,16 @@ async function query(source, sql, params = []) {
     if (source.type === 'oracle') {
         const oracledb = loadDriver('oracledb');
         if (!oracledb) throw new Error(DEP_HINT.oracle);
-        const conn = await oracledb.getConnection({
+        const _qOraParams = {
             user: source.user, password: secrets.resolve('db:' + source.id, source.password),
             connectString: `${source.host}:${source.port || 1521}/${source.database}`
-        });
+        };
+        if (source.privilege === 'SYSDBA') _qOraParams.privilege = oracledb.SYSDBA;
+        else if (source.privilege === 'SYSOPER') _qOraParams.privilege = oracledb.SYSOPER;
+        const conn = await oracledb.getConnection(_qOraParams);
         try {
             // Oracle 默认不自动提交，且本函数每次调用即开即关连接：DML 必须 autoCommit，否则 close 时回滚（表现为「写入成功但无数据」）
-            const isDml = /^\s*(insert|update|delete|merge)\b/i.test(sql);
+            const isDml = /^\s*(insert|update|delete|merge|begin)\b/i.test(sql);
             const result = await conn.execute(sql, params, {
                 outFormat: oracledb.OUT_FORMAT_OBJECT,
                 autoCommit: isDml
@@ -175,8 +181,8 @@ async function query(source, sql, params = []) {
             host: source.host, port: source.port || 5432, user: source.user,
             password: secrets.resolve('db:' + source.id, source.password), database: source.database || undefined
         });
-        await client.connect();
         try {
+            await client.connect();
             const res = await client.query(sql, params);
             return {
                 columns: res.fields && res.fields.length ? res.fields.map(f => f.name) : (res.rows[0] ? Object.keys(res.rows[0]) : []),
@@ -220,14 +226,17 @@ async function openSession(source) {
     if (source.type === 'oracle') {
         const oracledb = loadDriver('oracledb');
         if (!oracledb) throw new Error(DEP_HINT.oracle);
-        const conn = await oracledb.getConnection({
+        const _sessOraParams = {
             user: source.user, password: secrets.resolve('db:' + source.id, source.password),
             connectString: `${source.host}:${source.port || 1521}/${source.database}`
-        });
+        };
+        if (source.privilege === 'SYSDBA') _sessOraParams.privilege = oracledb.SYSDBA;
+        else if (source.privilege === 'SYSOPER') _sessOraParams.privilege = oracledb.SYSOPER;
+        const conn = await oracledb.getConnection(_sessOraParams);
         return {
             type: 'oracle',
             async query(sql, params = []) {
-                const isDml = /^\s*(insert|update|delete|merge)\b/i.test(sql);
+                const isDml = /^\s*(insert|update|delete|merge|begin)\b/i.test(sql);
                 const result = await conn.execute(sql, params, {
                     outFormat: oracledb.OUT_FORMAT_OBJECT, autoCommit: isDml
                 });

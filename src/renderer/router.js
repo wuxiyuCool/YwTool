@@ -14,8 +14,10 @@
  *   本文件 menu:update 同步「当前域 + 可见范围」→ 主进程重建原生菜单
  *   用户点击菜单项 → 主进程推送 menu:navigate → 本文件 switchDomain / navigate
  *
- * 页面模块统一契约：export { render(), mount(root) }
+ * 页面模块统一契约：export { render(), mount(root), unmount?() }
  *   render() 返回 HTML 字符串；mount(root) 负责加载数据与绑定事件（支持 async）
+ *   unmount() 可选：切走前调用，用于解绑事件 / 清定时器 / 销毁作用域状态；
+ *   mount() 也可直接 return 一个清理函数（两者同时存在时先跑返回值，再跑 unmount）
  */
 import * as dashboard from './pages/dashboard.js';
 import * as hosts from './pages/hosts.js';
@@ -25,6 +27,7 @@ import * as scripts from './pages/scripts.js';
 import * as dbconfig from './pages/dbconfig.js';
 import * as sql from './pages/sql.js';
 import * as etl from './pages/etl.js';
+import * as etlBoard from './pages/etlBoard.js';
 import * as netsec from './pages/netsec.js';
 import * as infosec from './pages/infosec.js';
 import * as sensitive from './pages/sensitive.js';
@@ -38,6 +41,7 @@ import * as agentBoard from './pages/agentBoard.js';
 import * as aiPanel from './aiPanel.js';
 import { api } from './api.js';
 import { toast } from './ui.js';
+import { createLifecycle } from './kit/lifecycle.js';
 import { bootstrap, getUser } from './session.js';
 
 const icons = {
@@ -85,6 +89,7 @@ const pages = {
     dbconfig: { label: '数据库配置', sub: '数据源增删改查 · 连接测试 · 驱动状态', domain: 'database', icon: icons.plug, module: 'dbconfig', mod: dbconfig },
     sql: { label: 'SQL 工作台', sub: '库表结构浏览 · SQL 脚本执行 · 执行历史', domain: 'database', icon: icons.database, module: 'sqltools', mod: sql },
     etl: { label: '数据集成', sub: '库对库 · 文件对库 · 库对文件 同步向导', domain: 'database', icon: icons.transfer, module: 'etl', mod: etl },
+    etlBoard: { label: 'ETL 看板', sub: '并行任务监控 · 实时进度 · 执行历史', domain: 'database', icon: icons.activity, module: 'etl', mod: etlBoard },
     netsec: { label: '网络安全', sub: '请求构造重放 · 本地抓包代理 · 断点改包', domain: 'security', icon: icons.activity, module: 'netsec', mod: netsec },
     infosec: { label: '信息安全', sub: '哈希 · 加解密 · JWT · 二维码工具箱', domain: 'security', icon: icons.lock, module: 'infosec', mod: infosec },
     accounts: { label: '多系统账号', sub: '第三方系统凭据加密存储 · 模拟登录', domain: 'system', icon: icons.key, module: 'accounts', mod: accounts },
@@ -105,6 +110,15 @@ const subEl = document.getElementById('page-sub');
 
 let current = null;
 let currentDomain = null;
+
+/* ------------------------------------------------------------------
+ * 页面生命周期
+ * ------------------------------------------------------------------
+ * 旧实现只 mount 不 unmount：页面模块里的模块级 let（编辑态、过滤词、
+ * 定时器、document 级监听）在切页后全部残留，回到页面会带着上次的编辑态。
+ * 逻辑收在 kit/lifecycle.js（可单测），这里只做接线。
+ * ------------------------------------------------------------------ */
+const life = createLifecycle();
 
 /* ------------------------------------------------------------------
  * 权限判定
@@ -274,6 +288,13 @@ async function navigate(id) {
         return;
     }
 
+    const token = life.begin();
+
+    // 先卸上一页：解绑事件、清定时器、销毁作用域状态
+    await life.leave();
+    // 卸载期间又发生了新导航 → 本次作废，交给后发的那次
+    if (!life.isCurrent(token)) return;
+
     current = id;
     if (page.domain !== currentDomain && domainPages(page.domain).length) {
         currentDomain = page.domain;
@@ -299,7 +320,9 @@ async function navigate(id) {
     contentEl.scrollTop = 0;
 
     try {
-        await page.mod.mount(contentEl);
+        const cleanup = await page.mod.mount(contentEl);
+        // mount 期间被切走：lifecycle 会立刻跑清理，避免污染新页面
+        await life.settle(token, { cleanup, unmount: page.mod.unmount });
     } catch (err) {
         console.error('[page] mount 失败', id, err);
         toast(`「${page.label}」数据加载失败：${err.message}`, 'danger');

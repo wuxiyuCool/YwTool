@@ -223,6 +223,11 @@ function demoFallback(channel, data) {
         case 'db:etl:tasks:save': return { ok: true, task: { id: 'et_demo', ...(data || {}) } };
         case 'db:etl:tasks:delete': return { ok: true };
         case 'db:etl:runs': return demo.demoEtlRuns;
+        // ETL V2 任务化通道演示模式桩
+        case 'db:etl:job:create': return { ok: false, message: '演示模式不执行真实同步，请通过 npm start 启动应用后再运行任务' };
+        case 'db:etl:job:cancel': return { ok: true };
+        case 'db:etl:job:list': return demo.demoEtlJobs || [];
+        case 'db:etl:job:detail': return null;
         case 'dbconfig:list': return demo.demoDbSources;
         case 'dbconfig:drivers': return demo.demoDriverMeta;
         case 'ledger:list': return demoLedgerRows();
@@ -584,7 +589,14 @@ export const api = {
             save: payload => invoke('db:etl:tasks:save', payload),
             remove: id => invoke('db:etl:tasks:delete', id)
         },
-        runs: (limit = 20) => invoke('db:etl:runs', { limit })
+        runs: (limit = 20) => invoke('db:etl:runs', { limit }),
+        /** V2 任务化运行实例：创建后立即返回 runId，进度走 onEtlJobUpdated 推送 */
+        job: {
+            create: task => invoke('db:etl:job:create', { task }),
+            cancel: runId => invoke('db:etl:job:cancel', { runId }),
+            list: (limit = 50) => invoke('db:etl:job:list', { limit }),
+            detail: runId => invoke('db:etl:job:detail', { runId })
+        }
     },
 
     dashboard: {
@@ -797,6 +809,12 @@ export const api = {
     onDataProgress: callback => {
         if (demoMode || typeof bridge.on !== 'function') return () => {};
         return bridge.on('data:progress', callback);
+    },
+
+    /** ETL V2 任务实例状态变更推送（创建/进度/完成/失败/取消） */
+    onEtlJobUpdated: callback => {
+        if (demoMode || typeof bridge.on !== 'function') return () => {};
+        return bridge.on('etl:job:updated', callback);
     }
 };
 

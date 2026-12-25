@@ -38,7 +38,7 @@ const MODULES = [
 
     { id: 'dbconfig', domain: 'database', label: '数据库配置', desc: '数据源增删改查与连接测试', pages: ['dbconfig'], caps: ['viewer', 'operator', 'admin'] },
     { id: 'sqltools', domain: 'database', label: 'SQL 工作台', desc: '库表结构浏览与 SQL 执行', pages: ['sql'], caps: ['viewer', 'operator', 'admin'] },
-    { id: 'etl', domain: 'database', label: '数据集成', desc: '库对库 / 文件对库 / 库对文件 同步', pages: ['etl'], caps: ['viewer', 'operator', 'admin'] },
+    { id: 'etl', domain: 'database', label: '数据集成', desc: '库对库 / 文件对库 / 库对文件 同步', pages: ['etl', 'etlBoard'], caps: ['viewer', 'operator', 'admin'] },
 
     { id: 'netsec', domain: 'security', label: '网络安全', desc: '请求重放 · 本地抓包代理 · 断点改包', pages: ['netsec'], caps: ['viewer', 'admin'] },
     { id: 'infosec', domain: 'security', label: '信息安全', desc: '哈希 / 加解密 / JWT / 二维码工具箱', pages: ['infosec'], caps: ['viewer', 'operator', 'admin'] },

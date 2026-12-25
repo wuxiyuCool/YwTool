@@ -22,7 +22,7 @@ const { encrypt, mask } = require('../crypto');
 const TYPES = [
     { id: 'mysql', label: 'MySQL', port: 3306, driver: 'mysql2', available: true },
     { id: 'oracle', label: 'Oracle', port: 1521, driver: 'oracledb', available: true },
-    { id: 'postgres', label: 'PostgreSQL', port: 5432, driver: 'pg', available: false, note: '驱动接口已预留，待后续版本接入' }
+    { id: 'postgres', label: 'PostgreSQL', port: 5432, driver: 'pg', available: true }
 ];
 
 const SCHEMA_VERSION = 1;
@@ -49,6 +49,8 @@ function normalize(payload = {}) {
     const type = TYPES.some(t => t.id === payload.type) ? payload.type : 'mysql';
     const port = parseInt(payload.port, 10);
     const meta = TYPES.find(t => t.id === type);
+    const ORACLE_PRIVILEGES = ['', 'SYSDBA', 'SYSOPER'];
+    const privilege = type === 'oracle' && ORACLE_PRIVILEGES.includes(payload.privilege) ? (payload.privilege || '') : '';
     return {
         id: payload.id || undefined,
         type,
@@ -57,6 +59,7 @@ function normalize(payload = {}) {
         port: Number.isFinite(port) && port > 0 ? port : meta.port,
         database: String(payload.database || '').trim(),
         user: String(payload.user || '').trim(),
+        privilege,
         note: String(payload.note || '').trim().slice(0, 200),
         tags: Array.isArray(payload.tags)
             ? payload.tags.map(t => String(t).trim()).filter(Boolean).slice(0, 8)
@@ -198,7 +201,7 @@ function setup(ipcMain) {
             if (existing) {
                 Object.assign(existing, {
                     name: data.name, type: data.type, host: data.host, port: data.port,
-                    database: data.database, user: data.user, note: data.note, tags: data.tags,
+                    database: data.database, user: data.user, privilege: data.privilege, note: data.note, tags: data.tags,
                     status: existing.host ? existing.status : deriveStatus(data, existing),
                     updatedAt: store.nowText()
                 });

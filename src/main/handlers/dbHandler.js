@@ -16,13 +16,15 @@ const audit = require('../auditLogger');
 const auth = require('../auth');
 const dbAdapters = require('../dbAdapters');
 const etl = require('../etl');
+const etlHandler = require('./etlHandler');
 
 const MAX_STATEMENTS = 10;
 const MAX_ROWS = 500;
 const HISTORY_LIMIT = 60;
 
-/** 数据库级毁灭性语句：直接拒绝（运维场景禁用） */
-const FATAL_PATTERN = /^\s*drop\s+(database|schema)\b/i;
+/** 数据库级毁灭性语句：直接拒绝（运维场景禁用）。
+ *  DROP TABLE / TRUNCATE TABLE 属高危写操作，与 DROP DATABASE / DROP SCHEMA 一并拦截。 */
+const FATAL_PATTERN = /^\s*(drop\s+(database|schema|table)|truncate(\s+table)?)\b/i;
 
 /** 拆分多语句：按分号切分（不处理字符串内分号的极端情况，内网可控场景够用） */
 function splitStatements(sql) {
@@ -68,10 +70,10 @@ async function executeSql(sourceId, sql) {
         recordHistory({
             sourceId, sourceName: source.name, type: source.type, user: operator,
             sql: String(sql).slice(0, 500), result: 'blocked', statementCount: statements.length,
-            durationMs: 0, rowCount: 0, message: '已拦截：不允许执行 DROP DATABASE / DROP SCHEMA',
+            durationMs: 0, rowCount: 0, message: '已拦截：不允许执行 DROP TABLE / TRUNCATE TABLE / DROP DATABASE / DROP SCHEMA（高危 DDL）',
             createdAt: store.nowText()
         });
-        return { ok: false, blocked: true, message: '已拦截：不允许执行 DROP DATABASE / DROP SCHEMA' };
+        return { ok: false, blocked: true, message: '已拦截：不允许执行 DROP TABLE / TRUNCATE TABLE / DROP DATABASE / DROP SCHEMA（高危 DDL）' };
     }
 
     if (!source.host || !source.user) {
@@ -99,7 +101,13 @@ async function executeSql(sourceId, sql) {
                 durationMs: Date.now() - t0
             });
         } catch (err) {
-            results.push({ sql: stmt, ok: false, error: err.message, durationMs: Date.now() - t0 });
+            const nativeCode = err.errorNum ? ` (ORA-${err.errorNum})` : (err.errno ? ` (${err.errno})` : '');
+            results.push({
+                sql: stmt, ok: false,
+                error: err.message + nativeCode,
+                rolled_back: false,  // 本函数无事务管理：已成功的语句已提交，失败前的操作无法自动回滚
+                durationMs: Date.now() - t0
+            });
             // 单条失败即中止后续语句（保持事务语义清晰）
             break;
         }
@@ -146,7 +154,11 @@ function toCsv(columns, rows) {
     return head + '\r\n' + body;
 }
 
-function setup(ipcMain) {
+function setup(ipcMain, mainWindow) {
+    // V2：注册任务化 ETL 通道（SGOPS_ETL_V2=0 时跳过）
+    // mainWindow 可能在 setup 时还未创建（index.js 先 registerIpc 后 createWindow）
+    // etlHandler.setup 内部通过闭包引用，延迟绑定即可
+    etlHandler.setup(mainWindow);
     ipcMain.handle('sql:execute', (e, { sourceId, sql }) => executeSql(sourceId, sql));
 
     ipcMain.handle('sql:export', (e, { columns, rows, filename }) => {
@@ -218,15 +230,18 @@ function setup(ipcMain) {
         if (!source) return { ok: false, message: '数据源不存在' };
         try {
             const tables = await dbAdapters.listTables(source);
+            const batch = 8; // 每批并发建连数：Oracle 每连 ~500ms，8 并发可把 200 表从 ~100s 降到 ~15s
             const groups = [];
-            for (const t of tables.slice(0, 200)) {
-                try {
-                    // eslint-disable-next-line no-await-in-loop
-                    const columns = await dbAdapters.describeTable(source, t.name);
-                    groups.push({ name: t.name, comment: t.comment || '', columns });
-                } catch (err) {
-                    groups.push({ name: t.name, comment: t.comment || '', columns: [], error: err.message });
-                }
+            const list = tables.slice(0, 200);
+            for (let i = 0; i < list.length; i += batch) {
+                const chunk = list.slice(i, i + batch);
+                const results = await Promise.allSettled(
+                    chunk.map(t => dbAdapters.describeTable(source, t.name)
+                        .then(columns => ({ name: t.name, comment: t.comment || '', columns }))
+                        .catch(err => ({ name: t.name, comment: t.comment || '', columns: [], error: err.message }))
+                    )
+                );
+                for (const r of results) groups.push(r.value);
             }
             return { ok: true, groups };
         } catch (err) {
@@ -282,8 +297,11 @@ function setup(ipcMain) {
             }));
         }));
 
-    /** 执行同步任务（支持 dryRun 试运行）；进度经 data:progress 推送 */
+    /** 执行同步任务（支持 dryRun 试运行）；进度经 data:progress 推送
+     *  V2 模式下正式执行改为任务化：立即返回 { ok:true, async:true, runId } */
     ipcMain.handle('db:etl:run', async (event, { task } = {}) => {
+        const v2 = await etlHandler.handleRunV2(event, { task });
+        if (v2) return v2;
         const send = payload => {
             if (!event.sender.isDestroyed()) event.sender.send('data:progress', payload);
         };
