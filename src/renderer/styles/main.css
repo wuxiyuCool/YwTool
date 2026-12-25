@@ -434,17 +434,22 @@ body {
 .btn-danger { background: var(--danger); color: #fff; }
 .btn-danger:hover { background: #cf3a3f; }
 
-.btn-sm { padding: 4px 10px; font-size: var(--fs-12); border-radius: 6px; }
+/* btn-sm 最小高度 28px（WCAG 2.2 AA 24px + 2px 间距余量），
+   垂直 padding 从 4px 升至 6px，不改变整体视觉密度感。 */
+.btn-sm { padding: 6px 10px; font-size: var(--fs-12); border-radius: 6px; min-height: 28px; }
 
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
+/* btn-link 在紧凑表格里缺乏最小触达尺寸；
+   min-height + padding 保证可指向区域 ≥ 24px（WCAG 2.2 AA）。 */
 .btn-link {
     background: none;
     border: none;
     color: var(--primary);
+    min-height: 24px;
+    padding: 2px 6px;
     cursor: pointer;
     font-size: var(--fs-12);
-    padding: 2px 6px;
     font-family: var(--font);
 }
 .btn-link:hover { text-decoration: underline; }
@@ -1870,7 +1875,9 @@ body.ai-resizing .ai-panel { transition: none; }
 }
 
 .ai-panel-actions { display: flex; align-items: center; gap: 6px; }
-.ai-panel-actions .icon-btn { width: 30px; height: 30px; border-radius: 8px; }
+/* AI 面板内图标按钮紧凑，保持 30px 视觉尺寸，
+   用 min-width/min-height 防止在更小容器里被压缩到 24px 以下。 */
+.ai-panel-actions .icon-btn { width: 30px; height: 30px; min-width: 30px; min-height: 30px; border-radius: 8px; }
 .ai-panel-actions .icon-btn svg { width: 15px; height: 15px; }
 
 /* 上下文胶囊：当前页面 / 选中对象（如脚本） */
