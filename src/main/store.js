@@ -33,7 +33,6 @@ function seeds() {
             whitelistEnabled: true,
             logRetentionDays: 180,
             alertMode: 'ui',
-            currentUser: 'admin',
             // 模块权限总开关：关闭后所有角色按系统内置默认权限执行
             modulePermEnabled: true,
             // 凭据保存时自动同步到外置密钥文件（v1: 密文落盘）
@@ -299,6 +298,36 @@ function persist() {
 // 进程退出兜底：窗口内未落盘的脏数据不丢
 process.on('exit', () => { try { flush(); } catch (e) { /* 退出路径不抛 */ } });
 
+/**
+ * 首次运行初始化管理员凭据：随机口令 + 一次性提示文件
+ * - 口令写入 DATA_DIR/admin-initial-password.txt（首登修改密码后由 auth.changePassword 删除）
+ * - 非管理员种子账号一律置为停用，由管理员按需开通，杜绝已知口令横行
+ */
+function initAdminCredential(d) {
+    const chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';
+    const bytes = require('crypto').randomBytes(16);
+    let pass = '';
+    for (let i = 0; i < 14; i++) pass += chars[bytes[i] % chars.length];
+
+    const admin = Array.isArray(d.users) && d.users.find(u => u.username === 'admin');
+    if (admin) {
+        admin.password = hashPassword(pass);
+        admin.mustChangePassword = true;
+        admin.lastLoginAt = null;
+    }
+    (d.users || []).forEach(u => {
+        if (u.username !== 'admin') u.enabled = false;
+    });
+
+    ensureDirs();
+    const file = path.join(DATA_DIR, 'admin-initial-password.txt');
+    fs.writeFileSync(file,
+        `SgOps 初始管理员凭据（一次性）\n\n用户名：admin\n密码：${pass}\n\n生成时间：${nowText()}\n` +
+        `首次登录后系统将强制修改密码，该文件随之自动删除。请妥善保管，勿外传。\n`,
+        'utf8');
+    return file;
+}
+
 function load() {
     if (db) return db;
     ensureDirs();
@@ -309,10 +338,12 @@ function load() {
             // 文件损坏时备份并重建种子数据
             fs.copyFileSync(DB_FILE, DB_FILE + '.broken-' + Date.now());
             db = seeds();
+            initAdminCredential(db);   // 重建库视同首次运行：随机口令 + 一次性凭据文件
             writeNow();   // 首次建库同步落盘：保证数据文件立刻存在
         }
     } else {
         db = seeds();
+        initAdminCredential(db);       // 首次运行：管理员口令随机化，不再使用固定默认口令
         writeNow();
     }
     migrate();
@@ -481,8 +512,14 @@ function nextTaskId() {
     return `T-${day}-${String(state.counter.task).padStart(4, '0')}`;
 }
 
+/** 首登改密成功后删除一次性凭据文件（不存在时静默） */
+function clearAdminCredentialFile() {
+    const file = path.join(DATA_DIR, 'admin-initial-password.txt');
+    try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch (e) { /* 删除失败不阻塞改密 */ }
+}
+
 module.exports = {
     load, persist, flush, list, get, set, find, upsert, remove,
-    nextTaskId, uid, nowText, ensureDirs,
+    nextTaskId, uid, nowText, ensureDirs, initAdminCredential, clearAdminCredentialFile,
     DATA_DIR, LOG_DIR, DB_FILE
 };

@@ -140,8 +140,14 @@ function moduleLevel(user, moduleId) {
 const findUser = username => store.list('users').find(u => u.username === username) || null;
 
 /**
+ * mustChangePassword 期间允许的通道白名单：密码修改 + 会话查询 + 退出
+ * 其余所有通道均拒绝，确保密码轮换强制生效（主进程层面，不依赖渲染器跳转）
+ */
+const CHANGE_PWD_CHANNELS = new Set(['auth:password', 'auth:session', 'auth:logout']);
+
+/**
  * 通道鉴权：返回 { ok, code, message }
- * 依次校验：会话 → 角色能力 → 模块可见性 → 模块内角色
+ * 依次校验：会话 → 强制改密 → 角色能力 → 模块可见性 → 模块内角色
  */
 function authorize(channel) {
     if (PUBLIC_CHANNELS.has(channel)) return { ok: true };
@@ -149,6 +155,12 @@ function authorize(channel) {
     const session = getSession();
     if (!session) {
         return { ok: false, code: 'UNAUTHORIZED', message: '会话已失效，请重新登录' };
+    }
+
+    // 强制改密门禁：mustChangePassword 期间只开放密码相关通道（主进程层面强制，不依赖渲染器跳转）
+    const _mustChangePwdUser = findUser(session.username);
+    if (_mustChangePwdUser && _mustChangePwdUser.mustChangePassword && !CHANGE_PWD_CHANNELS.has(channel)) {
+        return { ok: false, code: 'PASSWORD_CHANGE_REQUIRED', message: '首次登录须先修改密码后才能使用其他功能' };
     }
 
     const caps = ROLE_CAPS[session.role] || { read: false, write: false, admin: false };
@@ -295,6 +307,8 @@ function changePassword(username, oldPwd, newPwd) {
     user.password = hashPassword(newPwd);
     user.mustChangePassword = false;
     store.persist();
+    store.flush();   // 改密属关键路径：崩溃后不得回退到 mustChangePassword 状态
+    store.clearAdminCredentialFile();   // 一次性初始凭据随首登改密删除
     audit.write({ type: '操作', user: user.username, detail: '修改登录口令' });
     return { ok: true, user: publicUser(user) };
 }

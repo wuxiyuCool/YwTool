@@ -99,7 +99,10 @@ function cancelJob(runId) {
         if (idx >= 0) queue.splice(idx, 1);
         inst.status = 'cancelled';
         inst.endedAt = now();
+        inst.result = { ok: false, partial: false, read: 0, written: 0, failed: 0, durationMs: 0, errors: [], message: '已取消' };
         inst.progress.message = '已取消';
+        _persistRun(inst);
+        instances.delete(inst.runId);
         notify(inst);
         return { ok: true };
     }
@@ -237,8 +240,9 @@ function _onWorkerEnd(inst, result) {
         message: result.message || ''
     };
 
-    // 落库
+    // 落库，然后从内存 Map 中移除（历史已落盘，listJobs/getJob 均可回查）
     _persistRun(inst);
+    instances.delete(inst.runId);
     notify(inst);
 
     // 推进队列
