@@ -50,9 +50,11 @@ function semanticViolation(criterion, quote) {
         return new RegExp(`(^|[^\\w-])${escapeRegExp(token)}($|[^\\w-])`).test(q) ? null : `状态未达到「${token}」`;
     }
     const nums = (q.match(/\d+(?:\.\d+)?/g) || []).map(Number);
-    const below = c.match(/(?:低于|小于|不超过|不高于|至多|最多|≤)\s*(\d+(?:\.\d+)?)/);
+    // 上下限关键词互斥：「不超过/不高于」含「超过/高于」子串，负面词必须先整体匹配并
+    // 用 (?<!不) 排除其肯定子串，否则同一条标准会同时命中两个方向的比对。
+    const below = c.match(/(?:不超过|不高于|不大于|至多|最多|≤|(?<!不)低于|(?<!不)小于)\s*(\d+(?:\.\d+)?)/);
     if (below && nums.some(n => n > Number(below[1]))) return `实测值超过上限 ${below[1]}`;
-    const above = c.match(/(?:高于|大于|超过|至少|不少于|不低于|≥)\D{0,6}(\d+(?:\.\d+)?)/);
+    const above = c.match(/(?:至少|不少于|不低于|≥|(?<!不)超过|(?<!不)高于|(?<!不)大于)\D{0,2}(\d+(?:\.\d+)?)/);
     if (above && nums.length && nums.every(n => n < Number(above[1]))) return `实测值未达下限 ${above[1]}`;
     return null;
 }

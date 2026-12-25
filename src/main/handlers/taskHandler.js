@@ -10,6 +10,7 @@ const audit = require('../auditLogger');
 const security = require('../security');
 const alerts = require('../alerts');
 const ssh = require('../ssh');
+const auth = require('../auth');
 const { buildScriptCommand } = require('../scriptUtil');
 
 function broadcast(channel, payload) {
@@ -45,6 +46,8 @@ const runningIds = new Set();
 
 async function runTask(payload) {
     const config = store.get('config');
+    // 审计归因以当前登录会话为准（与 dbHandler 一致）；config.currentUser 是种子默认值，从未随登录更新
+    const operator = (auth.getSession() || {}).username || 'system';
     const { cmd, hostIds = [], scriptId = null, concurrency, timeout } = payload;
 
     // 目标主机解析
@@ -69,7 +72,7 @@ async function runTask(payload) {
     if (!check.ok) {
         const blockedTask = store.upsert('tasks', {
             id: taskId, cmd: label, hostIds: targets.map(h => h.id), hostCount: targets.length,
-            status: 'blocked', operator: config.currentUser, createdAt: store.nowText(),
+            status: 'blocked', operator, createdAt: store.nowText(),
             results: [], blockReason: check.reason
         });
         return { ok: false, blocked: true, message: check.reason, task: summary(blockedTask) };
@@ -78,7 +81,7 @@ async function runTask(payload) {
     // 2) 落库：执行中
     const task = store.upsert('tasks', {
         id: taskId, cmd: label, hostIds: targets.map(h => h.id), hostCount: targets.length,
-        status: 'running', operator: config.currentUser, createdAt: store.nowText(),
+        status: 'running', operator, createdAt: store.nowText(),
         concurrency: Number(concurrency) || config.maxConcurrency,
         timeout: Number(timeout) || config.cmdTimeout,
         whitelisted: check.whitelisted, results: []
@@ -118,7 +121,7 @@ async function runTask(payload) {
 
     // 5) 审计留痕
     audit.write({
-        type: '命令', user: config.currentUser,
+        type: '命令', user: operator,
         detail: `${taskId} 在 ${targets.length} 台主机执行 ${label}（成功 ${summary(task).successCount} / 失败 ${summary(task).failedCount}）`,
         result: task.status === 'success' ? 'success' : 'failed'
     });

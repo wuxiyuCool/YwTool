@@ -24,7 +24,7 @@ const HISTORY_LIMIT = 60;
 
 /** 数据库级毁灭性语句：直接拒绝（运维场景禁用）。
  *  DROP TABLE / TRUNCATE TABLE 属高危写操作，与 DROP DATABASE / DROP SCHEMA 一并拦截。 */
-const FATAL_PATTERN = /^\s*(drop\s+(database|schema|table)|truncate(\s+table)?)\b/i;
+const FATAL_PATTERN = /^\s*(drop\s+(database|schema|table)|truncate\b)/i;
 
 /** 拆分多语句：按分号切分（不处理字符串内分号的极端情况，内网可控场景够用） */
 function splitStatements(sql) {
