@@ -191,6 +191,10 @@
 
     --font: var(--font-sans);
     --mono: var(--font-mono);
+
+    /* 旧名补全：main.css 中少量用到的变量，对应到新体系 */
+    --card-bg:   var(--surface-1);    /* 卡片背景（同 --card） */
+    --warning:   var(--warn-text);    /* border-left 警告色 */
 }
 
 /* ============================================================
