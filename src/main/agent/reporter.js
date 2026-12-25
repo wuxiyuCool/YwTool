@@ -312,7 +312,9 @@ async function callReport(t, { workerText, abortReason, fixedStatus }, slot, dia
     if (first && !dlg.some(m => m.role === 'tool')) return first;
     const reason = first ? '完成标准与引用未逐项匹配' : '报告 JSON 无法解析';
     const revised = await review(`\n上次${reason}。仅按相同输入纠正一次；证据不足列明缺口，禁止直接撤单。`);
-    return revised ?? null;
+    // 纠正轮约束：指令已明确"禁止直接撤单"，模型若仍输出 dropped，视为越权撤单，
+    // 返回 null 让 finalize 走 failedDegraded 兜底，而非把 dropped 当合法结果放行。
+    return (revised && revised.status === 'dropped') ? null : (revised ?? null);
 }
 
 /** 时机①：worker 正常结束 → report 独立判终态；
