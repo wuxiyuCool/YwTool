@@ -702,7 +702,9 @@ function streamFallbackError(msg) {
 
 /** 可并发快路径白名单：纯只读取证、无审批、无副作用、互不依赖的工具。
  *  同一决策轮发出多个此类调用时整批 Promise.all 并发（对齐 Claude Code / Codex 并行工具调用）；
- *  任何执行类 / agent_report / propose_ticket / generate_data / save_script 不进白名单，保持串行。 */
+ *  任何执行类 / agent_report / propose_ticket / generate_data / save_script 不进白名单，保持串行。
+ *  ⚠️ 维护约束：凡会置 terminalReport（即 agent_report 等终态语义工具）一律禁止加入此白名单——
+ *  并发路径不保证调用顺序与 skipCalls 配对，终态工具串行执行才能保证工单收尾语义。 */
 const PARALLEL_SAFE_TOOLS = new Set([
     'list_hosts', 'list_db_sources', 'list_scripts', 'list_terminals',
     'describe_table', 'search_context', 'decompress',
@@ -1030,7 +1032,10 @@ async function chatAgent(messages, options = {}) {
         const allParallelSafe = calls.length > 1 && calls.every(c => PARALLEL_SAFE_TOOLS.has(c.function?.name));
         if (allParallelSafe && !(signal && signal.aborted)) {
             await Promise.all(calls.map(call => execOne(call)));
-            return false;
+            // 并发路径返回 terminalReport 而非常量 false：白名单当前不含 agent_report，
+            // 该值恒为 false，与串行路径语义一致；若未来误把终态工具加入 PARALLEL_SAFE_TOOLS，
+            // 这里仍能正确终止循环，不会静默吞掉终止信号。
+            return terminalReport;
         }
 
         for (let i = 0; i < calls.length; i++) {
