@@ -17,6 +17,9 @@ const FIELDS = [
     { name: 'port', label: '端口', type: 'number', default: 3306, min: 1, max: 65535 },
     { name: 'database', label: '库名 / 服务名', mono: true },
     { name: 'user', label: '用户名', mono: true },
+    { name: 'privilege', label: '连接权限', type: 'select',
+      options: [{ value: '', label: '普通连接（默认）' }, { value: 'SYSDBA', label: 'SYSDBA（SYS 账户需选此项）' }, { value: 'SYSOPER', label: 'SYSOPER' }],
+      hint: '仅 Oracle 有效。使用 SYS 账户时必须选 SYSDBA。' },
     { name: 'password', label: '连接口令', type: 'password', span: 2, hint: '口令加密存储；编辑时留空表示不修改。' },
     { name: 'tags', label: '标签（逗号分隔）' },
     { name: 'enabled', label: '启用', type: 'switch', default: true, hint: '停用后不在 SQL 工作台展示。' },
@@ -110,13 +113,14 @@ export function mount(root) {
         const incomplete = src && src.tags === undefined;
         let ready = !incomplete;
         editor.setTitle(src ? `配置 · ${src.name}` : '新增数据源');
+        const syncPrivilege = v => f.show('privilege', v.type === 'oracle');
         const f = form(editor.body, { fields: FIELDS, onChange: (v, name) => {
-            if (name === 'type') f.set('port', TYPES[v.type]?.port || 3306);
+            if (name === 'type') { f.set('port', TYPES[v.type]?.port || 3306); syncPrivilege(v); }
         } });
         const msg = notice(editor.body);
         msg.el.hidden = true;
         const message = (text, tone = 'danger') => { msg.setTone(tone); msg.setText(text); msg.el.hidden = false; };
-        const fill = s => f.setValues({ type: 'mysql', port: 3306, ...s, tags: (s?.tags || []).join(', '), enabled: s?.enabled !== false, password: '' }, { reset: true });
+        const fill = s => { f.setValues({ type: 'mysql', port: 3306, ...s, tags: (s?.tags || []).join(', '), enabled: s?.enabled !== false, password: '' }, { reset: true }); syncPrivilege(f.values()); };
         const lock = disabled => FIELDS.forEach(({ name }) => f.disable(name, disabled || (name === 'type' && !!src)));
         fill(src);
         lock(!ready);

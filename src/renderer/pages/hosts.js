@@ -102,7 +102,11 @@ export async function mount(root) {
     const search = searchBox(filterBar, {
         placeholder: '搜索主机名 / IP…',
         width: 240,
-        onInput: v => { keyword = v; paint(); }
+        onInput: v => {
+            // 防抖 120ms：100+ 主机时每次击键都重绘，加节流避免卡顿
+            clearTimeout(search._debounce);
+            search._debounce = setTimeout(() => { keyword = v; paint(); }, 120);
+        }
     });
     scope.defer(() => search.destroy());
 
@@ -171,6 +175,11 @@ export async function mount(root) {
                 label: '编辑',
                 guard: () => guardWrite('编辑主机', MODULE),
                 run: row => { openEditor(row); }
+            },
+            {
+                key: 'copy',
+                label: '复制新增',
+                run: row => openEditor(row, true)
             },
             {
                 key: 'delete',
@@ -275,7 +284,7 @@ export async function mount(root) {
         },
         {
             name: 'password', label: '登录密码', type: 'password', span: 2,
-            placeholder: '留空表示不修改',
+            placeholder: '新增时请填写密码，编辑时留空不修改',
             hint: '密码认证必填；使用 AES-256-GCM 加密后存储于本地库，界面不会回显明文（编辑时留空表示不修改）',
             validate: (v, d) => (editingId || d.authType !== 'password' || v ? true : '密码认证需填写登录密码')
         }
@@ -310,8 +319,8 @@ export async function mount(root) {
         preview.setText(`登录名将自动拼接为：${joined || '堡垒机账号/目标主机IP/目标账号'}；连接时自动启用 ssh-rsa / ssh-dss 旧算法兼容`);
     };
 
-    const openEditor = async host => {
-        if (!guardWrite(host ? '编辑主机' : '添加主机', MODULE)) return;
+    const openEditor = async (host, copy = false) => {
+        if (!guardWrite(host && !copy ? '编辑主机' : '添加主机', MODULE)) return;
         // 正在编辑且有未保存修改时点另一行：先确认，避免静默丢改动
         if (editor.isOpen && editor.dirty) {
             const ok = await askConfirm({
@@ -322,7 +331,7 @@ export async function mount(root) {
             if (!ok) return;
         }
 
-        editingId = host ? host.id : null;
+        editingId = host && !copy ? host.id : null;
         editor.clear();
         editor.body.appendChild(f.el);
         editor.body.appendChild(preview.el);
@@ -331,7 +340,7 @@ export async function mount(root) {
         const parts = isH3c ? parseH3cUser(host.user) : null;
         f.setValues({
             template: isH3c ? 'h3c' : 'plain',
-            name: host ? host.name : '',
+            name: copy ? host.name + '（副本）' : host ? host.name : '',
             port: host ? host.port : 22,
             ip: host ? host.ip : '',
             user: host ? host.user : '',
@@ -348,7 +357,7 @@ export async function mount(root) {
         syncTemplate(f.get('template'));
         syncAuth(f.get('authType'));
         syncPreview();
-        editor.setTitle(host ? `编辑主机 · ${host.name}` : '添加主机', host ? `${host.ip}:${host.port || 22}` : '');
+        editor.setTitle(copy ? '复制新增 · ' + host.name : host ? `编辑主机 · ${host.name}` : '添加主机', host ? `${host.ip}:${host.port || 22}` : '');
         editor.setDirty(false);
         editor.setFooter([
             { label: '取消', onClick: () => editor.requestClose() },

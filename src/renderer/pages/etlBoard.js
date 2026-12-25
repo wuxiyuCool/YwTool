@@ -34,7 +34,10 @@ function formatDuration(ms) {
     if (!ms) return '-';
     if (ms < 1000) return `${ms}ms`;
     if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-    return `${(ms / 60000).toFixed(1)}min`;
+    if (ms < 3600000) return `${(ms / 60000).toFixed(1)}min`;
+    const h = Math.floor(ms / 3600000);
+    const m = Math.floor((ms % 3600000) / 60000);
+    return `${h}h ${m}m`;
 }
 
 function fmtNum(n) {
@@ -238,11 +241,8 @@ export async function mount(root) {
 
         // 新建任务（跳转向导页）
         if (btn.id === 'etlb-new') {
-            // 触发路由跳转
-            const event = new CustomEvent('click', { bubbles: true });
-            const goto = document.createElement('div');
-            goto.dataset.goto = 'etl';
-            document.getElementById('content').dispatchEvent(Object.assign(event, { target: goto }));
+            const nav = document.querySelector('.nav-item[data-page="etl"]');
+            if (nav) nav.click();
             return;
         }
 

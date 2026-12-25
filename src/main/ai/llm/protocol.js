@@ -61,7 +61,10 @@ function openaiBody(cfg, messages, { stream, model, tools, toolChoice }) {
     return body;
 }
 
-/** OpenAI 形状消息 → Anthropic messages（system 抽出、tool_calls→tool_use、tool→tool_result） */
+/** OpenAI 形状消息 → Anthropic messages（system 抽出、tool_calls→tool_use、tool→tool_result）
+ *  扩展思考 + 工具轮：Anthropic 要求把带 signature 的 thinking 块原样回传，
+ *  否则下一轮 /v1/messages 直接 400（thinking 块不签名会破坏工具决策链）。
+ *  归一化侧把 thinking 块保存在 assistant 消息的 thinking_blocks 字段，此处还原。 */
 function toAnthropicMessages(msgs) {
     const out = [];
     let pending = null;
@@ -81,8 +84,15 @@ function toAnthropicMessages(msgs) {
         flush();
         if (m.role === 'assistant') {
             const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
-            if (calls.length) {
+            const thinks = Array.isArray(m.thinking_blocks)
+                ? m.thinking_blocks.filter(b => b && b.thinking)
+                : [];
+            if (calls.length || thinks.length) {
                 const blocks = [];
+                thinks.forEach(b => blocks.push({
+                    type: 'thinking', thinking: String(b.thinking),
+                    signature: String(b.signature || '')
+                }));
                 if (m.content) blocks.push({ type: 'text', text: String(m.content) });
                 calls.forEach(c => blocks.push({
                     type: 'tool_use', id: c.id,
@@ -134,10 +144,14 @@ function normalizeResponse(json, protocol) {
         const blocks = Array.isArray(json.content) ? json.content : [];
         let text = '';
         let thinking = '';
+        const thinkBlocks = [];
         const tool_calls = [];
         for (const b of blocks) {
             if (b.type === 'text') text += b.text || '';
-            else if (b.type === 'thinking') thinking += b.thinking || '';
+            else if (b.type === 'thinking') {
+                thinking += b.thinking || '';
+                if (b.thinking) thinkBlocks.push({ thinking: b.thinking, signature: b.signature || '' });
+            }
             else if (b.type === 'tool_use') {
                 tool_calls.push({
                     id: b.id, type: 'function',
@@ -148,6 +162,7 @@ function normalizeResponse(json, protocol) {
         return {
             role: 'assistant', content: text,
             reasoning_content: thinking || undefined,
+            thinking_blocks: thinkBlocks.length ? thinkBlocks : undefined,
             tool_calls: tool_calls.length ? tool_calls : undefined
         };
     }

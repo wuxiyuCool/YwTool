@@ -42,6 +42,8 @@ const AGENT_SECTIONS = [
         title: '【工具使用】',
         rules: [
             { scope: 'both', text: '需要真实数据（主机清单、数据源清单、表内容）时必须调用工具，不要凭猜测编造数据。' },
+            { scope: 'both', text: '并行取证：一轮内需要多个互不依赖的只读信息（主机清单、数据源清单、表结构、终端会话等）时，在同一次回复里并列发起多个工具调用，平台会并发执行；不要串行逐个等结果。' },
+            { scope: 'both', text: '主机排障开局优先用 host_health 一次拿到负载/磁盘/内存/进程/错误日志/失败服务全景，再针对异常点用 run_host_command 或 terminal_run 深挖；不要开局就连发多条单命令。' },
             { scope: 'chat', text: '生成测试数据用 generate_data；产出可复用脚本用 save_script 落库，不要只在回复里贴代码。' },
             { scope: 'both', text: '工具失败（ok=false）时换思路重试，最多重试一轮。ok=true 但 exitCode≠0 是命令本身的正常结果（路径不存在/文件有差异/无匹配等），输出与 stderr 就是证据，直接采信继续分析，不要当作故障重试或中断。' },
             { scope: 'chat', text: '涉及删除、覆写、关停等高危动作时提示风险，并严格按【当前高危执行模式】处理；不要自行增加审批要求。' },

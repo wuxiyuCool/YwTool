@@ -507,9 +507,15 @@ async function request(payload, ctx = {}) {
         } else {
             let raw = false;
             try {
-                raw = await approver(payload);
-            } catch {
-                payload.__outcome = 'unavailable';   // 通道异常不向模型抛，fail-closed
+                const APPROVER_TIMEOUT_MS = 5 * 60 * 1000;
+                raw = await Promise.race([
+                    approver(payload),
+                    new Promise((_, reject) =>
+                        setTimeout(() => reject(Object.assign(new Error('审批等待超时'), { __approval: 'unavailable' })), APPROVER_TIMEOUT_MS)
+                    )
+                ]);
+            } catch (e) {
+                payload.__outcome = (e && e.__approval) || 'unavailable';   // 通道异常/超时不向模型抛，fail-closed
             }
             if (payload.__outcome) outcome = String(payload.__outcome);
             else if (raw === true) outcome = 'allowed-once';

@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ETL V2 改造进度表</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;font-size:14px;background:#f5f6fa;color:#222;padding:24px}
+h1{font-size:22px;font-weight:700;margin-bottom:4px}
+.subtitle{color:#666;font-size:13px;margin-bottom:28px}
+.section{margin-bottom:32px}
+.section-title{font-size:16px;font-weight:600;margin-bottom:12px;padding-bottom:6px;border-bottom:2px solid #e0e3ea}
+table{width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+th{background:#f0f2f8;font-weight:600;text-align:left;padding:10px 14px;font-size:13px;color:#444;white-space:nowrap}
+td{padding:10px 14px;border-top:1px solid #eef0f5;vertical-align:top;line-height:1.5}
+tr:last-child td{border-bottom:none}
+.badge{display:inline-block;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:600;white-space:nowrap}
+.done{background:#e6f9f0;color:#1a7a4a}
+.in-progress{background:#fff3e0;color:#b35a00}
+.pending{background:#f0f2f8;color:#555}
+.skip{background:#fce4ec;color:#b71c1c}
+.note{font-size:12px;color:#888;margin-top:3px}
+.file{font-family:'Consolas','Monaco',monospace;font-size:12px;color:#3b6ea8;background:#eef3fb;padding:1px 6px;border-radius:3px}
+.risk{color:#c0392b;font-size:12px;margin-top:4px}
+.metric-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;margin-bottom:16px}
+.metric-card{background:#fff;border-radius:8px;padding:16px 20px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+.metric-card .val{font-size:28px;font-weight:700;color:#2d6be4;margin:4px 0}
+.metric-card .label{font-size:12px;color:#888}
+.metric-card .note{font-size:11px;color:#aaa}
+.arch{background:#fff;border-radius:8px;padding:16px 20px;box-shadow:0 1px 4px rgba(0,0,0,.08);font-family:monospace;font-size:13px;line-height:1.9;white-space:pre;overflow-x:auto;color:#334}
+ul{padding-left:20px}
+li{margin-bottom:4px}
+</style>
+</head>
+<body>
+<h1>SgOps ETL V2 — 改造进度表</h1>
+<p class="subtitle">更新时间：2026-12-16 &nbsp;|&nbsp; 状态：P0–P3 实施完成，待实机验收</p>
+
+<!-- 指标卡 -->
+<div class="section">
+<div class="section-title">改造指标（目标 vs 现状）</div>
+<div class="metric-grid">
+  <div class="metric-card">
+    <div class="label">任务并行度</div>
+    <div class="val">4+</div>
+    <div class="note">原：1（串行阻塞）→ 现：最多 4 个独立进程并行</div>
+  </div>
+  <div class="metric-card">
+    <div class="label">深翻页性能</div>
+    <div class="val">O(1)</div>
+    <div class="note">原：OFFSET O(N) 越翻越慢 → 键集分页 O(1)</div>
+  </div>
+  <div class="metric-card">
+    <div class="label">读写流水线</div>
+    <div class="val">≈2×</div>
+    <div class="note">原：串行（读完才写）→ 读下批同时写当批，吞吐翻倍</div>
+  </div>
+  <div class="metric-card">
+    <div class="label">崩溃隔离</div>
+    <div class="val">进程级</div>
+    <div class="note">原：主进程内→ worker 崩溃不影响应用</div>
+  </div>
+  <div class="metric-card">
+    <div class="label">可见性</div>
+    <div class="val">全局</div>
+    <div class="note">原：切页即断 → ETL 看板随时可查所有任务</div>
+  </div>
+  <div class="metric-card">
+    <div class="label">可取消</div>
+    <div class="val">✓</div>
+    <div class="note">原：不可中断 → 任意时刻取消，当前批次完成后退出</div>
+  </div>
+</div>
+<p style="font-size:12px;color:#999">「性能提升 100 倍」和「bug 降低 90%」无可重复基线，不空口宣称。键集分页+流水线在大表（&gt;10 万行）场景实测后填入实际倍数。</p>
+</div>
+
+<!-- 架构图 -->
+<div class="section">
+<div class="section-title">架构概览</div>
+<div class="arch">Renderer（etl 向导页 / etlBoard 看板页）
+     │  IPC: db:etl:job:create / db:etl:job:cancel / db:etl:job:list
+     ▼
+Main Process（etlHandler → jobManager）
+     │  管理 RunInstance 生命周期（pending→running→done/failed/cancelled）
+     │  IPC 推送: etl:job:updated  →  Renderer（etlBoard 实时更新）
+     ▼
+utilityProcess × N（src/main/etl/worker.js）
+     │  每任务独立 OS 进程，连接信息由主进程 resolveTask() 注入
+     │  通过 process.parentPort 通信（progress / done / error / cancel）
+     ▼
+Source DB / Target DB（via dbAdapters，键集分页 + 读写流水线）
+
+回退：SGOPS_ETL_V2=0 → 旧同步路径原样运行</div>
+</div>
+
+<!-- 需求清单 -->
+<div class="section">
+<div class="section-title">需求清单 &amp; 完成状态</div>
+<table>
+<thead>
+<tr><th>#</th><th>需求</th><th>优先级</th><th>状态</th><th>交付文件</th><th>备注</th></tr>
+</thead>
+<tbody>
+<tr>
+  <td>R1</td>
+  <td><strong>任务运行实例</strong><br>每次执行生成唯一 runId，有状态机（pending/running/done/failed/cancelled）</td>
+  <td>P0</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/main/etl/jobManager.js</span></td>
+  <td>内存管理 + store 落库，重启后历史不丢</td>
+</tr>
+<tr>
+  <td>R2</td>
+  <td><strong>独立进程隔离</strong><br>每任务 utilityProcess，崩溃不影响主进程</td>
+  <td>P0</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/main/etl/worker.js</span></td>
+  <td>etl.js 改为懒加载 store/audit，worker 路径不 require electron</td>
+</tr>
+<tr>
+  <td>R3</td>
+  <td><strong>V2 IPC 接线</strong><br>db:etl:job:create / cancel / list / detail 四个新通道</td>
+  <td>P0</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/main/handlers/etlHandler.js</span><br><span class="file">src/main/handlers/dbHandler.js</span></td>
+  <td>db:etl:run 在 V2 模式下委托 jobManager；dryRun 仍同步</td>
+</tr>
+<tr>
+  <td>R4</td>
+  <td><strong>主进程凭据注入</strong><br>resolveTask() 展开连接信息（含解密密码），worker 不碰 store/secrets</td>
+  <td>P0</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/main/etl.js</span>（resolveTask + _resolvedDb）</td>
+  <td>prepareSource / runEtl 识别 _resolvedDb，向后兼容</td>
+</tr>
+<tr>
+  <td>R5</td>
+  <td><strong>取消信号</strong><br>主进程发 cancel，worker 批次间检查优雅退出</td>
+  <td>P0</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/main/etl/worker.js</span><br><span class="file">src/main/etl.js</span>（cancelSignal 注入）</td>
+  <td>runEtl 收 ctx.cancelSignal，循环内 cancelled() 检查</td>
+</tr>
+<tr>
+  <td>R6</td>
+  <td><strong>并发池</strong><br>最多 MAX_CONCURRENT（默认 4）任务同时运行，超出排队</td>
+  <td>P0</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/main/etl/jobManager.js</span></td>
+  <td>FIFO 队列，前置任务完成自动出队</td>
+</tr>
+<tr>
+  <td>R7</td>
+  <td><strong>ETL 看板页</strong><br>独立菜单页，运行中卡片+进度条+取消；历史表格+重试</td>
+  <td>P1</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/renderer/pages/etlBoard.js</span></td>
+  <td>订阅 etl:job:updated 实时推送；kit 内核（createScope/resource/status）</td>
+</tr>
+<tr>
+  <td>R8</td>
+  <td><strong>三处注册</strong><br>menuModel / permissions / router 对齐</td>
+  <td>P1</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/main/menuModel.js</span><br><span class="file">src/main/permissions.js</span><br><span class="file">src/renderer/router.js</span></td>
+  <td>etlBoard 挂在 database 域 / etl 模块；仅 admin 可创建/取消任务</td>
+</tr>
+<tr>
+  <td>R9</td>
+  <td><strong>preload 白名单 &amp; api.js</strong><br>新 V2 通道加入白名单；api.etl.job.* 命名空间</td>
+  <td>P1</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/preload/preload.js</span><br><span class="file">src/renderer/api.js</span></td>
+  <td>etl:job:updated 加入 pushChannels；演示模式桩数据完整</td>
+</tr>
+<tr>
+  <td>R10</td>
+  <td><strong>键集分页（Keyset Pagination）</strong><br>自动检测 ORDER BY，消除深翻页 O(N) 劣化</td>
+  <td>P2</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/main/etl.js</span>（paginateKeyset + detectKeysetCols）</td>
+  <td>MySQL/PG 启用；Oracle 降级 ROWNUM（需实测后决定是否启用）</td>
+</tr>
+<tr>
+  <td>R11</td>
+  <td><strong>读写流水线</strong><br>读取下一批时并发写入当前批，吞吐约 2× 提升</td>
+  <td>P2</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/main/etl.js</span>（Promise.all 读写并发）</td>
+  <td>键集路径和 OFFSET 降级路径均已实现流水线</td>
+</tr>
+<tr>
+  <td>R12</td>
+  <td><strong>自检：看板页桩测试</strong><br>验证渲染/推送更新/取消/卸载退订</td>
+  <td>P3</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">.workbuddy/page-etlboard-test.js</span></td>
+  <td>6 类断言覆盖核心场景</td>
+</tr>
+<tr>
+  <td>R13</td>
+  <td><strong>回退开关</strong><br>SGOPS_ETL_V2=0 恢复旧同步执行路径</td>
+  <td>全程</td>
+  <td><span class="badge done">✓ 完成</span></td>
+  <td><span class="file">src/main/handlers/etlHandler.js</span><br><span class="file">src/main/handlers/dbHandler.js</span></td>
+  <td>V2_ENABLED 判断，旧 db:etl:run 路径保留原样</td>
+</tr>
+<tr>
+  <td>R14</td>
+  <td><strong>WritePool（多连接并行写入）</strong><br>目标库多条写连接，默认 4 条并发</td>
+  <td>P2+</td>
+  <td><span class="badge pending">待做</span></td>
+  <td>-</td>
+  <td>键集分页+流水线已是主要提速手段；WritePool 收益视实测而定，可在 P4 推进</td>
+</tr>
+<tr>
+  <td>R15</td>
+  <td><strong>实机验收</strong><br>Electron 桌面会话下起 worker，真实 DB 读写，进度推送验证</td>
+  <td>P3</td>
+  <td><span class="badge in-progress">待验收</span></td>
+  <td>-</td>
+  <td>老板桌面起 electron . --remote-debugging-port=9222 后连 CDP 验证</td>
+</tr>
+<tr>
+  <td>R16</td>
+  <td><strong>基准测试</strong><br>建立大表（&gt;10 万行）读写基准，记录键集分页 vs OFFSET 实测倍数</td>
+  <td>P4</td>
+  <td><span class="badge pending">待做</span></td>
+  <td>-</td>
+  <td>有基线才能宣称「性能提升 N 倍」，建议与实机验收同步进行</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<!-- 文件清单 -->
+<div class="section">
+<div class="section-title">交付文件清单</div>
+<table>
+<thead>
+<tr><th>类型</th><th>文件路径</th><th>说明</th></tr>
+</thead>
+<tbody>
+<tr><td>新增</td><td><span class="file">src/main/etl/jobManager.js</span></td><td>任务运行时：生命周期管理、并发池、worker 派发</td></tr>
+<tr><td>新增</td><td><span class="file">src/main/etl/worker.js</span></td><td>utilityProcess 执行单元，纯数据搬运，不依赖 electron</td></tr>
+<tr><td>新增</td><td><span class="file">src/main/handlers/etlHandler.js</span></td><td>V2 IPC 通道注册，db:etl:job:* 四个接口</td></tr>
+<tr><td>新增</td><td><span class="file">src/renderer/pages/etlBoard.js</span></td><td>ETL 看板页，实时进度+历史+取消+重试</td></tr>
+<tr><td>新增</td><td><span class="file">.workbuddy/page-etlboard-test.js</span></td><td>看板页 DOM 桩测试</td></tr>
+<tr><td>修改</td><td><span class="file">src/main/etl.js</span></td><td>懒加载 store/audit/auth；_resolvedDb 注入；cancelSignal；paginateKeyset；读写流水线；resolveTask</td></tr>
+<tr><td>修改</td><td><span class="file">src/main/handlers/dbHandler.js</span></td><td>db:etl:run 委托 V2；import etlHandler</td></tr>
+<tr><td>修改</td><td><span class="file">src/preload/preload.js</span></td><td>V2 通道加白名单；etl:job:updated 加 pushChannels</td></tr>
+<tr><td>修改</td><td><span class="file">src/renderer/api.js</span></td><td>api.etl.job.* 命名空间；onEtlJobUpdated；演示桩数据</td></tr>
+<tr><td>修改</td><td><span class="file">src/main/auth.js</span></td><td>ADMIN_ONLY 追加 db:etl:job:create / cancel</td></tr>
+<tr><td>修改</td><td><span class="file">src/main/menuModel.js</span></td><td>追加 etlBoard 菜单项</td></tr>
+<tr><td>修改</td><td><span class="file">src/main/permissions.js</span></td><td>etl 模块 pages 追加 etlBoard</td></tr>
+<tr><td>修改</td><td><span class="file">src/renderer/router.js</span></td><td>import etlBoard；注册路由条目</td></tr>
+<tr><td>文档</td><td><span class="file">.workbuddy/reports/2026-12-16-ETL任务化改造-设计文档.md</span></td><td>架构决策、IPC 契约、文件清单</td></tr>
+</tbody>
+</table>
+</div>
+
+<!-- 待办 -->
+<div class="section">
+<div class="section-title">下一步（待老板确认优先级）</div>
+<table>
+<thead>
+<tr><th>事项</th><th>说明</th><th>前置</th></tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>实机验收</strong></td>
+  <td>老板桌面起 <span class="file">electron . --remote-debugging-port=9222</span>，连 CDP，走一遍：创建任务 → 看板实时进度 → 取消 → 重试 → 历史记录</td>
+  <td>-</td>
+</tr>
+<tr>
+  <td><strong>大表基准测试</strong></td>
+  <td>找一张 10 万+行的表，分别跑旧 OFFSET 路径（SGOPS_ETL_V2=0）和新键集+流水线，记录实测耗时与倍数</td>
+  <td>实机验收</td>
+</tr>
+<tr>
+  <td><strong>WritePool（R14）</strong></td>
+  <td>目标库多连接并行写入，读写流水线已做后这里的收益视实测决定</td>
+  <td>基准测试</td>
+</tr>
+<tr>
+  <td><strong>Oracle 键集分页</strong></td>
+  <td>当前 Oracle 降级 ROWNUM，确认键集方案后启用</td>
+  <td>实机验收</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p style="font-size:12px;color:#bbb;margin-top:32px;text-align:center">SgOps ETL V2 · 生成于 2026-12-16</p>
+</body>
+</html>

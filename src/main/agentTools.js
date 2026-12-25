@@ -153,6 +153,62 @@ const TOOLS = {
         }
     },
 
+    /** 主机健康全景（复合只读诊断）：一条 SSH 会话取全量证据，省多轮工具调用 */
+    host_health: {
+        name: 'host_health',
+        label: '主机健康全景',
+        desc: '对一台纳管主机做只读健康巡检，一次返回：负载与运行时长、磁盘分区占用、内存/交换、CPU 占用前 5 进程、内存占用前 5 进程、最近 20 行系统日志(错误/失败)、failed 状态的 systemd 服务。适用于「看看这台机器有什么问题」类排障开局；需要更细的证据（某目录大小、某服务日志全文）再用 run_host_command 单条查询',
+        risk: '只读',
+        gate: 'allowRemoteExec',
+        scopeKind: 'host', scopeArg: 'hostId',
+        schema: {
+            type: 'object',
+            properties: {
+                hostId: { type: 'string', description: '主机 id（list_hosts 可查）' }
+            },
+            required: ['hostId']
+        },
+        async run(args = {}, ctx = {}) {
+            const host = store.list('hosts').find(h => h.id === String(args.hostId || ''));
+            if (!host) return { ok: false, error: '主机不存在，请先用 list_hosts 查询' };
+            // 复合只读命令：硬编码无注入向量（无用户输入进入命令字符串），逐节验证黑名单后拼接
+            // security.validate 对整串长命令检查。各节命令均为固定字面量，不含用户参数，无法注入
+            const sections = [
+                'echo "=== 负载/运行时长 ==="; uptime',
+                'echo "=== 磁盘占用 ==="; df -h -x tmpfs -x devtmpfs 2>/dev/null || df -h',
+                'echo "=== 内存/交换 ==="; free -m 2>/dev/null || cat /proc/meminfo | head -5',
+                'echo "=== CPU 前5进程 ==="; ps -eo pid,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -6',
+                'echo "=== 内存前5进程 ==="; ps -eo pid,pcpu,pmem,comm --sort=-pmem 2>/dev/null | head -6',
+                'echo "=== 近期错误日志 ==="; (dmesg -T 2>/dev/null | tail -n 20; journalctl -p err -n 20 --no-pager 2>/dev/null) | tail -n 30',
+                'echo "=== failed 服务 ==="; systemctl --failed --no-legend --no-pager 2>/dev/null | head -20 || true'
+            ];
+            // 逐节过黑名单：复合巡检命令是固定字面量，黑名单规则不应误拦；
+            // 若命中说明管理员规则过于宽泛，此处明确拦截并给出提示，不静默绕过
+            for (const sec of sections) {
+                const check = security.validate(sec, { user: ctx.user, source: `AI Agent 巡检 → ${host.name}` });
+                if (!check.ok) return { ok: false, blocked: true, error: `巡检命令被安全规则拦截：${check.reason}（如需放开，请到「系统配置 → 命令安全」调整规则）` };
+            }
+            const command = sections.join(' ; ');
+            const timeoutSec = store.get('config').cmdTimeout || 30;
+            const started = Date.now();
+            const res = await ssh.execOnHost(host, command, timeoutSec);
+            const ran = res.exitCode !== null && res.exitCode !== undefined;
+            audit.write({
+                type: '查询', user: ctx.user || '-', source: 'AI Agent',
+                detail: `AI Agent 只读巡检 ${host.name}（${host.ip}）`,
+                result: res.status === 'success' ? 'success' : 'failed'
+            });
+            return {
+                ok: ran || res.status === 'success',
+                host: host.name, ip: host.ip,
+                durationMs: Date.now() - started,
+                exitCode: ran ? res.exitCode : null,
+                output: clamp(String(res.output || '')),
+                error: ran ? undefined : (res.error || '巡检命令执行失败')
+            };
+        }
+    },
+
     /** 结构化测试数据生成：全部本地合成，不外发 */
     generate_data: {
         name: 'generate_data',

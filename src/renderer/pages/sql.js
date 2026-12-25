@@ -77,24 +77,40 @@ const historyResult = r => {
 };
 
 function sourceCard(s, active) {
+    const addr = s.host
+        ? `${s.host}:${s.port}${s.database ? '/' + s.database : ''}`
+        : '未填写地址';
     return `
-    <div class="card db-card${active ? ' active' : ''}${sourceReady(s) ? '' : ' sql-dim'}" data-id="${esc(s.id)}">
-        <div class="card-header sql-card-head">
-            <div class="row-center sql-min0">
-                <strong class="sql-ellipsis">${esc(s.name)}</strong>
-                ${typeTag(s.type)}
-            </div>
-            ${sourceStatus(s)}
-        </div>
-        <div class="muted mono sql-meta">
-            ${s.host ? esc(s.host) + ':' + esc(s.port) + (s.database ? '/' + esc(s.database) : '') : '未填写连接地址'}
-        </div>
-        <div class="toolbar sql-card-actions">
-            <button class="btn btn-ghost btn-sm" data-act="use" ${sourceReady(s) ? '' : 'disabled'}>${active ? '当前使用' : '切换到此库'}</button>
+    <div class="db-row${active ? ' active' : ''}${sourceReady(s) ? '' : ' dim'}" data-id="${esc(s.id)}"
+         title="${esc(s.name)} · ${esc(s.user || '未设置用户')} · ${esc(addr)}">
+        ${sourceStatus(s)}
+        <strong class="db-row-name">${esc(s.name)}</strong>
+        <span class="db-row-addr mono">${esc(addr)}</span>
+        <div class="db-row-actions">
+            <button class="btn-link${active ? ' is-current' : ''}" data-act="use" ${sourceReady(s) ? '' : 'disabled'}>${active ? '使用中' : '切换'}</button>
             <button class="btn-link" data-act="test" data-write>测试</button>
-            <button class="btn-link" data-act="refresh">刷新结构</button>
+            <button class="btn-link" data-act="refresh">刷新</button>
         </div>
     </div>`;
+}
+
+function sourceGrouped(sources, activeSourceId) {
+    const order = ['mysql', 'oracle', 'postgres'];
+    const groups = {};
+    sources.forEach(s => {
+        const t = s.type || 'other';
+        if (!groups[t]) groups[t] = [];
+        groups[t].push(s);
+    });
+    const types = [...new Set([...order, ...Object.keys(groups)])].filter(t => groups[t]);
+    if (types.length === 0) return '<div class="empty">暂无数据源，请到「数据库运维 → 数据库配置」新增</div>';
+    return types.map(t => {
+        const meta = TYPE_META[t] || { label: t };
+        return `<div class="db-group">
+            <div class="db-group-head">${esc(meta.label)}</div>
+            ${groups[t].map(s => sourceCard(s, s.id === activeSourceId)).join('')}
+        </div>`;
+    }).join('');
 }
 
 function scriptItem(s) {
@@ -200,6 +216,7 @@ function resultHtml(res) {
                     <span class="mono muted">${esc(st.durationMs)} ms</span></div>
                 <pre class="code-block">${esc(st.sql)}</pre>
                 ${flashHtml('danger', esc(st.error || '执行失败'))}
+                ${st.rolled_back === false ? '<div class="alert warn" style="margin-top:4px;font-size:12px">⚠️ 此前已成功执行的语句已提交，无法自动回滚，请手工核查数据一致性。</div>' : ''}
             </div>`;
         }
 
@@ -240,17 +257,25 @@ function resultHtml(res) {
 }
 
 function historyRow(h) {
+    const sqlFull = (h.sql || '').trim();
+    const countInfo = [
+        h.statementCount > 1 ? `${h.statementCount} 条` : '',
+        h.rowCount ? `${h.rowCount} 行` : ''
+    ].filter(Boolean).join(' · ') || '-';
     return `
-    <tr data-id="${esc(h.id)}">
-        <td class="muted">${esc(shortTime(h.createdAt))}</td>
-        <td>${esc(h.sourceName || '-')}</td>
-        <td>${typeTag(h.type)}</td>
-        <td class="mono sql-cell-ellipsis" title="${esc(h.sql)}">${esc((h.sql || '').replace(/\s+/g, ' '))}</td>
-        <td>${esc(h.statementCount || 1)}</td>
-        <td class="muted">${esc(h.rowCount || 0)}</td>
-        <td class="muted">${esc(h.durationMs || 0)} ms</td>
-        <td>${historyResult(h.result)}</td>
-        <td class="muted">${esc(h.user || '-')}</td>
+    <tr class="hist-row" data-id="${esc(h.id)}" data-sql="${esc(sqlFull)}">
+        <td class="mono muted hist-time" style="white-space:nowrap;vertical-align:top">${esc(shortTime(h.createdAt))}</td>
+        <td style="white-space:nowrap;vertical-align:top">${esc(h.sourceName || '-')} ${typeTag(h.type)}</td>
+        <td class="hist-sql-cell" style="vertical-align:top">
+            <pre class="hist-sql">${esc(sqlFull)}</pre>
+        </td>
+        <td class="muted" style="white-space:nowrap;vertical-align:top">${esc(countInfo)}</td>
+        <td class="mono muted" style="white-space:nowrap;vertical-align:top">${esc(h.durationMs || 0)} ms</td>
+        <td style="vertical-align:top">${historyResult(h.result)}</td>
+        <td style="white-space:nowrap;vertical-align:top">
+            <button class="btn-link" data-act="load-hist" title="载入到编辑器">载入</button>
+            <span class="muted" style="margin-left:4px;font-size:11px">${esc(h.user || '-')}</span>
+        </td>
     </tr>`;
 }
 
@@ -335,9 +360,9 @@ LIMIT 20;</textarea>
                         <button type="button" class="btn btn-ghost btn-sm" id="btn-reload-history">刷新</button>
                     </header>
                     <div class="table-wrap">
-                        <table class="table">
-                            <thead><tr><th>时间</th><th>数据源</th><th>类型</th><th>SQL</th><th>语句数</th><th>行数</th><th>耗时</th><th>结果</th><th>操作人</th></tr></thead>
-                            <tbody id="sql-history">${loadingRow(9)}</tbody>
+                        <table class="table table-resizable" id="sql-history-table">
+                            <thead><tr><th data-col="time">时间</th><th data-col="src">数据源</th><th data-col="sql">SQL</th><th data-col="scale">规模</th><th data-col="dur">耗时</th><th data-col="result">结果</th><th data-col="user">操作人</th></tr></thead>
+                            <tbody id="sql-history">${loadingRow(7)}</tbody>
                         </table>
                     </div>
                 </section>
@@ -365,6 +390,50 @@ export async function mount(root) {
     const sourceSel = q('#exec-source');
     const statusEl = q('#exec-status');
     const searchEl = q('#schema-search');
+
+    /* ---- 执行历史表头列宽拖拽 ---- */
+    (function initColResize() {
+        const table = q('#sql-history-table');
+        if (!table) return;
+        const thead = table.querySelector('thead tr');
+        // 默认列宽（px），-1 表示自适应
+        const defaultWidths = { time: 90, src: 130, sql: -1, scale: 72, dur: 72, result: 72, user: 72 };
+        // 应用初始宽度
+        [...thead.querySelectorAll('th')].forEach(th => {
+            const w = defaultWidths[th.dataset.col];
+            if (w > 0) th.style.width = w + 'px';
+        });
+        thead.addEventListener('mousedown', e => {
+            const th = e.target.closest('th');
+            if (!th) return;
+            // 只在列右边 8px 区域内触发拖拽
+            const rect = th.getBoundingClientRect();
+            if (e.clientX < rect.right - 8) return;
+            e.preventDefault();
+            const startX = e.clientX;
+            const startW = th.offsetWidth;
+            const onMove = mv => {
+                const newW = Math.max(50, startW + mv.clientX - startX);
+                th.style.width = newW + 'px';
+            };
+            const onUp = () => {
+                document.removeEventListener('mousemove', onMove);
+                document.removeEventListener('mouseup', onUp);
+            };
+            document.addEventListener('mousemove', onMove);
+            document.addEventListener('mouseup', onUp);
+        });
+        // 光标：悬停在列右边缘时变 col-resize
+        thead.addEventListener('mousemove', e => {
+            const th = e.target.closest('th');
+            if (!th) return;
+            const rect = th.getBoundingClientRect();
+            th.style.cursor = e.clientX >= rect.right - 8 ? 'col-resize' : '';
+        });
+        thead.addEventListener('mouseleave', () => {
+            [...thead.querySelectorAll('th')].forEach(th => { th.style.cursor = ''; });
+        });
+    })();
 
     /* ---- 局部状态（替代模块级 let）---- */
     let activeSourceId = null;
@@ -401,9 +470,7 @@ export async function mount(root) {
     /* ---- 渲染 ---- */
     const paintSources = () => {
         const sources = srcRes.data || [];
-        grid.innerHTML = sources.length
-            ? sources.map(s => sourceCard(s, s.id === activeSourceId)).join('')
-            : '<div class="empty">暂无数据源，请到「数据库运维 → 数据库配置」新增</div>';
+        grid.innerHTML = sourceGrouped(sources, activeSourceId);
         sourceSel.innerHTML = sources.length
             ? sources.map(s => `<option value="${esc(s.id)}" ${s.id === activeSourceId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')
             : '<option value="">暂无数据源</option>';
@@ -427,7 +494,7 @@ export async function mount(root) {
         const history = historyRes.data || [];
         historyEl.innerHTML = history.length
             ? history.map(historyRow).join('')
-            : emptyRow(9, historyRes.error ? '历史加载失败：' + historyRes.error : '暂无执行记录');
+            : emptyRow(7, historyRes.error ? '历史加载失败：' + historyRes.error : '暂无执行记录');
     };
 
     scope.defer(srcRes.subscribe(() => {
@@ -557,7 +624,10 @@ export async function mount(root) {
             statusEl.textContent = res && res.totalDurationMs ? `耗时 ${res.totalDurationMs} ms` : '';
             // 触发刷新但不 await：避免桩里未 resolve 的 loader 把 mount 卡死
             historyRes.load();
-            loadSchema();
+            // 只在执行了 DDL（CREATE/DROP/ALTER/TRUNCATE）时才刷 schema；
+            // SELECT / DML 执行不改表结构，无需每次触发 200 次建连
+            const hasDdl = /^\s*(create|drop|alter|truncate)\b/im.test(statement);
+            if (hasDdl) loadSchema();
             srcRes.load();
         } catch (err) {
             if (!alive()) return;
@@ -797,6 +867,18 @@ export async function mount(root) {
         a.click();
         URL.revokeObjectURL(a.href);
         toast('结果已导出', 'success');
+    });
+
+    // 执行历史：载入到编辑器
+    scope.on(historyEl, 'click', e => {
+        const btn = e.target.closest('[data-act="load-hist"]');
+        if (!btn) return;
+        const tr = btn.closest('tr[data-id]');
+        const sql = tr ? tr.dataset.sql || '' : '';
+        if (!sql) { toast('该记录无 SQL 内容', 'warn'); return; }
+        inputEl.value = sql;
+        inputEl.focus();
+        toast('已载入到编辑器', 'success');
     });
 
     scope.on(q('#btn-reload-history'), 'click', () => historyRes.load());

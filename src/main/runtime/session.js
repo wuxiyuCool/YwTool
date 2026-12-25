@@ -134,9 +134,29 @@ function deriveMessages(src, opts = {}) {
         tail.pop();
         prefix.push(...projectOne([], evs[revision]));
     }
-    // 窗口开头落在一组工具结果内部时，跳过整段无父调用的结果。
-    while (tail.length && evs[tail.at(-1)].role === 'tool') tail.pop();
-    for (let i = tail.length - 1; i >= 0; i--) prefix.push(projectOne([], evs[tail[i]])[0]);
+    // 归一为时间正序的选中下标（tail 是最新在前收集的）
+    const order = tail.slice().reverse();
+    // 头部修剪：孤儿 tool（无父 assistant）会让 OpenAI 侧 400；assistant.tool_calls 的
+    // 结果不在窗口内时同样残缺（Anthropic 侧 tool_use 无对应 tool_result 直接 400），
+    // 两种情况都从窗口头部整条弹出，直到落到一条自洽消息为止
+    while (order.length) {
+        const first = evs[order[0]];
+        const isMsg = normType(first && first.type) === 'message';
+        if (isMsg && first.role === 'tool') { order.shift(); continue; }
+        if (isMsg && first.role === 'assistant' && Array.isArray(first.tool_calls) && first.tool_calls.length) {
+            const need = new Set(first.tool_calls.map(c => c && c.id).filter(Boolean));
+            const have = new Set();
+            for (const idx of order) {
+                const e = evs[idx];
+                if (normType(e && e.type) === 'message' && e.role === 'tool' && e.tool_call_id) have.add(e.tool_call_id);
+            }
+            let complete = true;
+            for (const id of need) if (!have.has(id)) { complete = false; break; }
+            if (!complete) { order.shift(); continue; }
+        }
+        break;
+    }
+    for (const idx of order) prefix.push(projectOne([], evs[idx])[0]);
     return prefix;
 }
 

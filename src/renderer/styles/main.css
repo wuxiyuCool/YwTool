@@ -1027,10 +1027,12 @@ table.table {
 .etl-progress-bar i {
     display: block;
     height: 100%;
-    width: 0;
+    width: 100%;
     border-radius: 999px;
     background: linear-gradient(90deg, #5b73f7, #3f5af0);
-    transition: width 0.25s ease;
+    transform: scaleX(0);
+    transform-origin: left;
+    transition: transform 0.25s ease;
 }
 
 @media (max-width: 900px) {
@@ -1289,13 +1291,6 @@ table.table {
 }
 
 /* 进度条（任务 / 调度） */
-.progress-track {
-    height: 6px;
-    background: #eef1f7;
-    border-radius: 3px;
-    overflow: hidden;
-}
-
 .progress-bar {
     height: 100%;
     background: var(--primary);
@@ -1304,22 +1299,120 @@ table.table {
 
 /* ---------------- SQL 工作台 ---------------- */
 
-.db-source-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: 12px;
-    margin-bottom: 16px;
+/* 数据源选择：紧凑单行列表（替代旧卡片网格，降低纵向占用） */
+.sql-source-grid {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--card);
+    margin-bottom: 14px;
+    overflow: hidden;
 }
 
-.db-card {
-    margin: 0 !important;
-    padding: 14px 16px;
+.sql-source-grid .empty { padding: 10px 12px; }
+
+/* 按数据库类型分组展示 */
+.db-group { display: flex; flex-direction: column; }
+.db-group + .db-group { border-top: 1px solid var(--border-strong); }
+.db-group-head {
+    padding: 5px 12px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--text-3);
+    background: var(--n-50, #f7f9fc);
+}
+.db-group .db-row:last-child { border-bottom: none; }
+
+.db-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 12px;
     cursor: pointer;
-    transition: border-color 0.15s, box-shadow 0.15s;
+    border-bottom: 1px solid var(--border);
+    min-width: 0;
+    transition: background 0.1s;
 }
 
-.db-card:hover { border-color: var(--primary); box-shadow: var(--shadow-md); }
-.db-card.active { border-color: var(--primary); background: var(--primary-soft); }
+.db-row:last-child { border-bottom: none; }
+.db-row:hover { background: var(--primary-soft); }
+.db-row.active { background: var(--primary-soft); box-shadow: inset 3px 0 0 var(--primary); }
+.db-row.dim { opacity: 0.55; }
+
+.db-row-name {
+    flex: 0 1 auto;
+    max-width: 200px;
+    min-width: 60px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+}
+
+.db-row-addr {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    color: var(--text-3);
+}
+
+.db-row-actions { display: flex; gap: 10px; flex-shrink: 0; }
+.db-row-actions .btn-link.is-current { color: var(--text-3); cursor: default; }
+
+/* 执行历史：SQL 列占满剩余宽度并自动换行（优先可读，不再单行截断） */
+#sql-history .hist-row td { padding-top: 8px; padding-bottom: 8px; }
+#sql-history .hist-sql-cell { width: auto; }
+#sql-history .hist-sql {
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 0;
+    padding: 6px 8px;
+    background: var(--n-50, #f7f9fc);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text-2);
+}
+#sql-history .hist-time { font-size: 11.5px; }
+
+/* 执行历史表：固定布局 + 列宽拖拽 */
+.table-resizable {
+    table-layout: fixed;
+    width: 100%;
+}
+
+.table-resizable thead th {
+    position: relative;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: none;
+}
+
+/* 列右边缘拖拽热区视觉提示（细竖线） */
+.table-resizable thead th::after {
+    content: '';
+    position: absolute;
+    right: 0;
+    top: 20%;
+    height: 60%;
+    width: 3px;
+    border-right: 2px solid var(--border-strong, #d0d7e3);
+    opacity: 0;
+    transition: opacity 0.1s;
+}
+
+.table-resizable thead th:hover::after {
+    opacity: 1;
+}
 
 .sql-layout {
     display: grid;
@@ -2088,7 +2181,7 @@ body.ai-resizing .ai-panel { transition: none; }
     line-height: 1.6;
     white-space: pre-wrap;
     word-break: break-all;
-    font-family: Consolas, Menlo, monospace;
+    font-family: var(--mono);
 }
 
 .ai-approval-tip {
@@ -2718,6 +2811,11 @@ body.ai-resizing .ai-panel { transition: none; }
 .wt-term-pane { position: absolute; inset: 0; padding: 8px 10px 6px; display: none; }
 .wt-term-pane .xterm { height: 100%; }
 .wt-term-pane .xterm-viewport { border-radius: 4px; }
+.wt-term-menu { position: absolute; z-index: 40; min-width: 96px; padding: 4px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(16,24,40,.24); }
+.wt-term-menu[hidden] { display: none; }
+.wt-term-menu button { display: block; width: 100%; padding: 6px 12px; border: 0; border-radius: 5px; background: transparent; color: var(--text-1); text-align: left; cursor: pointer; }
+.wt-term-menu button:hover:not(:disabled) { background: var(--primary-soft, #eef1fb); }
+.wt-term-menu button:disabled { color: var(--text-3); cursor: default; }
 
 .wt-quick-bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-top: 1px solid var(--border); background: #fafbfe; min-height: 38px; flex-shrink: 0; }
 .wt-quick-chips { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; }

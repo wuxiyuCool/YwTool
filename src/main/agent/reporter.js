@@ -99,7 +99,9 @@ function canReview(t, report, dialog) {
     const joined = quotes.join('\n');
     const violations = [];
     criteria.forEach((criterion, i) => {
-        const v = semanticViolation(criterion, criteria.length > 1 ? quotes[i] : joined);
+        // 无论单/多标准：优先用对应 quote 比对，quote 缺失时才回落拼接串，
+        // 避免单标准时把无关证据里的数字误投入数值上下限比对
+        const v = semanticViolation(criterion, quotes[i] ?? joined);
         if (v) violations.push(`「${criterion}」${v}`);
     });
     if (violations.length) {
@@ -262,11 +264,25 @@ function buildInput(t, { workerText, abortReason, fixedStatus, execMode, dialog 
         execMode
     };
     // 只压缩字段，不切断 JSON。保留标准、人工答复及状态字段。
+    // 极端防护：候选字段都压无可压（criteria / humanInputs 等结构超重）时强制截断兜底，
+    // 不再抛异常让整张报表走 degraded 回落。
     let json = JSON.stringify(input);
+    let _compressIter = 0;
     while (json.length > 48000) {
-        const key = ['workerConclusion', 'trace', 'brief'].sort((a, b) => input[b].length - input[a].length)[0];
-        const value = input[key];
-        if (value.length < 64) throw new Error('报表输入超过可用窗口');
+        if (++_compressIter > 20) {
+            input.trace = String(input.trace || '').slice(0, 500);
+            input.workerConclusion = String(input.workerConclusion || '').slice(0, 200);
+            json = JSON.stringify(input);
+            break;
+        }
+        const key = ['workerConclusion', 'trace', 'brief', 'humanInputs'].sort((a, b) => String(input[b] || '').length - String(input[a] || '').length)[0];
+        const value = String(input[key] || '');
+        if (value.length < 64) {
+            input.trace = String(input.trace || '').slice(0, 500);
+            input.workerConclusion = String(input.workerConclusion || '').slice(0, 200);
+            json = JSON.stringify(input);
+            break;
+        }
         const n = Math.floor(value.length / 4);
         input[key] = value.slice(0, n) + '…[省略]…' + value.slice(-n);
         json = JSON.stringify(input);
@@ -296,7 +312,7 @@ async function callReport(t, { workerText, abortReason, fixedStatus }, slot, dia
     if (first && !dlg.some(m => m.role === 'tool')) return first;
     const reason = first ? '完成标准与引用未逐项匹配' : '报告 JSON 无法解析';
     const revised = await review(`\n上次${reason}。仅按相同输入纠正一次；证据不足列明缺口，禁止直接撤单。`);
-    return revised?.status === 'dropped' ? null : revised;
+    return revised ?? null;
 }
 
 /** 时机①：worker 正常结束 → report 独立判终态；

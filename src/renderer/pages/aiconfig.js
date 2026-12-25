@@ -106,6 +106,10 @@ export function render() {
                         <label>上下文上限（tokens，留空=不限制；设置后超限会在发送前自动压缩，绝不超限发送）</label>
                         <input class="input" id="ai-ctxlimit" type="number" min="1024" step="1024" placeholder="不限制，如 65536 / 131072">
                     </div>
+                    <div class="form-item">
+                        <label>Agent 轮次上限（留空=跟随全局设置；本地小模型单工具调用可调高至 10~16）</label>
+                        <input class="input" id="ai-maxsteps" type="number" min="1" max="20" step="1" placeholder="跟随全局（默认 6）">
+                    </div>
                     <div class="form-row">
                         <div class="form-item">
                             <label>temperature（0~2，留空=跟随模型默认）</label>
@@ -486,6 +490,7 @@ export async function mount(root) {
         $('#ai-thinking').value = ['default', 'on', 'off'].includes(src.thinking) ? src.thinking : 'default';
         $('#ai-effort').value = ['low', 'medium', 'high', 'max'].includes(src.thinkingEffort) ? src.thinkingEffort : 'high';
         $('#ai-dialect').value = ['standard', 'deepseek', 'qwen'].includes(src.paramDialect) ? src.paramDialect : 'standard';
+        $('#ai-maxsteps').value = src.maxStepsOverride !== undefined && src.maxStepsOverride !== null ? src.maxStepsOverride : '';
         paintAdv();
     }
 
@@ -786,7 +791,8 @@ export async function mount(root) {
                 topP: $('#ai-topp').value,
                 thinking: $('#ai-thinking').value,
                 thinkingEffort: $('#ai-effort').value,
-                paramDialect: $('#ai-dialect').value
+                paramDialect: $('#ai-dialect').value,
+                maxStepsOverride: $('#ai-maxsteps').value
             });
             if (res && res.ok) {
                 toast('模型档案已保存', 'success');

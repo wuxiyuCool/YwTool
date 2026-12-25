@@ -9,10 +9,11 @@ const protocol = require('./protocol');
 
 const { openaiBody, anthropicBody, normalizeResponse } = protocol;
 
-/** 非流式总超时（毫秒） */
-const TIMEOUT_MS = 60000;
-/** 流式空闲超时（毫秒）：每收到数据重置倒计时，持续传输不中断 */
-const IDLE_MS = 60000;
+/** 非流式总超时（毫秒）：思考型模型完整响应可超 2 分钟，给足余量 */
+const TIMEOUT_MS = 300000;
+/** 流式空闲超时（毫秒）：每收到数据重置倒计时，持续传输不中断；
+ *  扩展思考模型在重负载服务上首 token 可能延迟 2+ 分钟 */
+const IDLE_MS = 180000;
 
 /** 合并超时信号与用户中止信号（AbortSignal.any 不可用时手动桥接） */
 function combineSignals(signals) {
@@ -207,7 +208,16 @@ async function fetchWithRetry(url, init, opts = {}) {
             return await attempt();
         } catch (err) {
             if (opts.signal && opts.signal.aborted) throw err;          // 用户中止：不重试
-            const transient = err.retryable || err.name === 'TimeoutError' ||
+            // POST 超时不能盲目重放，模型可能已经开始生成或执行工具。
+            // 网络连接在收到响应前失败仍按原策略重试。
+            if (err.name === 'TimeoutError') {
+                // 非流式路径：总超时到达（流式路径的空闲超时由看门狗在调用层捕获）
+                throw Object.assign(
+                    new Error(`AI 接口请求超时（${Math.round(TIMEOUT_MS / 60000)} 分钟），请检查网络连接与模型服务；若使用思考型模型，可切换为流式模式（面板默认）`),
+                    { name: 'TimeoutError' }
+                );
+            }
+            const transient = err.retryable ||
                 /timeout|aborted|network|fetch failed|ECONNRESET|ETIMEDOUT|socket|UND_ERR/i.test(err.message || '');
             if (!transient || i >= RETRY_BACKOFFS.length) throw err;
             if (typeof opts.onRetry === 'function') opts.onRetry(err.message);

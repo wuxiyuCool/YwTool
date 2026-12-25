@@ -386,6 +386,50 @@ export function mount(root) {
     const termBodyEl = root.querySelector('#wt-term-body');
     const inputEl = root.querySelector('#wt-input');
 
+    // 终端右键菜单沿用 xterm 的选区和输入通道，避免把复制/粘贴误发到远端 shell。
+    const termMenu = document.createElement('div');
+    termMenu.className = 'wt-term-menu';
+    termMenu.hidden = true;
+    termMenu.innerHTML = '<button type="button" data-term-copy>复制</button><button type="button" data-term-paste>粘贴</button>';
+    termBodyEl.appendChild(termMenu);
+    const hideTermMenu = () => { termMenu.hidden = true; };
+    const copyText = async text => {
+        if (!text) return;
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch (e) {
+            const ta = document.createElement('textarea');
+            ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+            document.body.appendChild(ta); ta.select();
+            try { document.execCommand('copy'); } finally { ta.remove(); }
+        }
+    };
+    termBodyEl.addEventListener('contextmenu', e => {
+        if (!e.target.closest('.xterm')) return;
+        const s = termSessions.get(activeSession);
+        if (!s || s.closed) return;
+        e.preventDefault();
+        const rect = termBodyEl.getBoundingClientRect();
+        termMenu.hidden = false;
+        termMenu.style.left = `${Math.min(e.clientX - rect.left, Math.max(0, rect.width - 120))}px`;
+        termMenu.style.top = `${Math.min(e.clientY - rect.top, Math.max(0, rect.height - 70))}px`;
+        termMenu.querySelector('[data-term-copy]').disabled = !s.term.hasSelection();
+    });
+    termMenu.addEventListener('click', async e => {
+        const s = termSessions.get(activeSession);
+        if (!s || s.closed) return hideTermMenu();
+        try {
+            if (e.target.closest('[data-term-copy]')) await copyText(s.term.getSelection());
+            if (e.target.closest('[data-term-paste]')) {
+                const text = await navigator.clipboard.readText();
+                if (text) s.term.paste(text);
+            }
+        } catch (err) { toast(err.message || '剪贴板不可用', 'warn'); }
+        hideTermMenu();
+    });
+    scope.on(document, 'click', hideTermMenu);
+    scope.on(document, 'scroll', hideTermMenu, true);
+
     const hostSearch = root.querySelector('#wt-host-search');
     const paintHostList = () => {
         const key = hostSearch.value.trim().toLowerCase();
@@ -482,7 +526,13 @@ export function mount(root) {
         batchTargets.add(res.sessionId);   // 新会话默认加入批量下发
         // 每一次键入（含 Tab 补全、方向键、Ctrl 组合）原样写入 PTY，交互与本地终端一致
         term.onData(data => { if (!sess.closed) api.terminal.input(res.sessionId, data); });
-        term.onResize(({ cols, rows }) => { if (!sess.closed) api.terminal.resize(res.sessionId, cols, rows); });
+        // resize 节流：窗口拖拽时 xterm 每帧可能触发多次，50ms debounce 防止向主进程发送数百次 IPC
+        let _resizeTimer = null;
+        term.onResize(({ cols, rows }) => {
+            if (sess.closed) return;
+            clearTimeout(_resizeTimer);
+            _resizeTimer = setTimeout(() => api.terminal.resize(res.sessionId, cols, rows), 50);
+        });
         showSession(res.sessionId);
         fitActive();
         writeSession(res.sessionId, `\x1b[36m已连接 ${res.hostName}\x1b[0m\r\n`);
@@ -595,7 +645,7 @@ export function mount(root) {
 
     // 点在终端区（含面板内边距）时确保键盘焦点交给 xterm
     termBodyEl.addEventListener('mousedown', e => {
-        if (e.target.closest('.wt-script-pop')) return;
+        if (e.target.closest('.wt-script-pop, .wt-term-menu')) return;
         const s = termSessions.get(activeSession);
         if (!s || s.closed) return;
         if (!e.target.closest('.xterm')) { e.preventDefault(); s.term.focus(); }
@@ -770,6 +820,11 @@ export function mount(root) {
         if (current.cmd === payload.cmd && current.scriptId === payload.scriptId) resultEl.innerHTML = alertHtml(r);
     });
 
+    // Ctrl+Enter 在命令框快速触发批量执行（与 SQL 工作台体验一致）
+    root.querySelector('#cmd-input').addEventListener('keydown', e => {
+        if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); root.querySelector('#btn-execute').click(); }
+    });
+
     root.querySelector('#btn-execute').addEventListener('click', async () => {
         if (!guardWrite('执行批量任务')) return;
         const payload = currentPayload();
@@ -791,7 +846,7 @@ export function mount(root) {
             progressEl.innerHTML = `<div class="alert ${t.status === 'success' ? 'success' : 'warn'}" style="margin-top:14px"><span>任务 ${esc(t.id)} 执行完成：成功 ${esc(t.successCount)} 台 · 失败 ${esc(t.failedCount)} 台</span></div>`;
             toast(`任务 ${t.id} 执行完成`, t.status === 'success' ? 'success' : 'warn');
             refreshHistory();
-            if (!editor?.isOpen) showResults(t.id);
+            if (!scheduleEditor?.isOpen) showResults(t.id);
         } else {
             progressEl.textContent = res?.message || '执行失败，请重试';
         }
@@ -810,8 +865,9 @@ export function mount(root) {
 
     /* ---------------- 定时任务（沿用原逻辑） ---------------- */
     const scheduleTbody = root.querySelector('#schedule-tbody');
-    let editor;
-    scope.defer(() => editor?.destroy());
+    // 定时任务编辑抽屉：独立命名（scheduleEditor），避免与批量执行结果区的引用混淆
+    let scheduleEditor;
+    scope.defer(() => scheduleEditor?.destroy());
 
     let scheduleVersion = 0, ready = false;
     const refreshSchedules = async () => {
@@ -826,8 +882,8 @@ export function mount(root) {
         } catch (err) { if (!scope.isDisposed() && version === scheduleVersion) scheduleTbody.innerHTML = emptyRow(7, '定时任务加载失败：' + err.message); }
     };
     function openScheduleModal(schedule) {
-        if (editor?.isOpen) return;
-        const d = editor = drawer({width:620, title:schedule ? `编辑 · ${schedule.name}` : '新增定时任务', subtitle:'设置周期、执行内容和目标主机。'});
+        if (scheduleEditor?.isOpen) return;
+        const d = scheduleEditor = drawer({width:620, title:schedule ? `编辑 · ${schedule.name}` : '新增定时任务', subtitle:'设置周期、执行内容和目标主机。'});
         d.body.innerHTML = scheduleFields();
         const q = selector => d.body.querySelector(selector);
         const values = {name:'', mode:'daily', time:'08:30', interval:30, cmd:'', concurrency:5, timeout:30};

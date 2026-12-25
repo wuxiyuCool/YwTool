@@ -145,7 +145,7 @@ function appendMessage(role, text, { streaming = false } = {}) {
         streamingEl = el;
         streamingRaw = '';
         // 模型首包/工具调用前可能静默数秒到一分钟，先给可见反馈，避免误以为无响应
-        el.querySelector('.ai-msg-bubble').innerHTML = '<span class="muted">思考中…（Agent 模式含工具调用与网络等待，最长 60 秒）</span>';
+        el.querySelector('.ai-msg-bubble').innerHTML = '<span class="muted">思考中…（Agent 模式含工具调用与网络等待，思考型模型可能需要数分钟）</span>';
     }
     scrollToBottom(true);
     return el;
@@ -168,7 +168,9 @@ function finalizeStreaming(text) {
 
 function updateStreaming(delta) {
     if (!streamingEl) return;
-    collapseThinking(); // 首个正文 delta → 思考区自动收起为「已思考 X 秒」
+    // 兼容网关在思考阶段夹送空白 content 片段（\n / 空格）：
+    // 只有首个「非空白」正文 delta 才收起思考区，避免思考未结束就被折叠
+    if (delta && delta.trim()) collapseThinking();
     streamingRaw += delta;
     streamingEl.querySelector('.ai-msg-bubble').innerHTML = renderContent(streamingRaw) || ' ';
     scrollToBottom();
@@ -915,6 +917,8 @@ async function toggleScopePop(forceOpen) {
     if (!open) { hideScopePop(); return; }
     hideConfirm(); hideSessionsPop();
     scopeBtnEl.setAttribute('aria-expanded', 'true');
+    scopePopEl.querySelector('#ai-scope-search').oninput = null;
+    scopePopEl.querySelector('#ai-scope-search').value = '';
     scopeListEl.innerHTML = '<div class="ai-empty">加载中…</div>';
     scopePopEl.classList.add('open');
     const version = ++scopeVersion;
@@ -924,10 +928,25 @@ async function toggleScopePop(forceOpen) {
     agentScope.hostIds = prune(agentScope.hostIds, d.hosts);
     agentScope.dbIds = prune(agentScope.dbIds, d.dbs);
     agentScope.sessionIds = prune(agentScope.sessionIds, d.terms);
+    const search = scopePopEl.querySelector('#ai-scope-search');
+    search.oninput = () => renderScopeResults(d, search.value);
+    renderScopeResults(d, search.value);
+}
+
+function renderScopeResults(d, query) {
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const matches = (...fields) => {
+        const text = fields.join(' ').toLowerCase();
+        return tokens.every(token => text.includes(token));
+    };
+    const hosts = d.hosts.filter(h => matches(h.name, h.ip, h.user));
+    const dbs = d.dbs.filter(s => matches(s.name, s.host, s.dbType, s.type));
+    const terms = d.terms.filter(s => matches(s.hostName, s.currentHost, ...(s.currentIps || [])));
+    scopeListEl.scrollTop = 0;
     scopeListEl.innerHTML =
-        scopeGroup('主机（SSH）', 'hostIds', d.hosts, h => h.name, h => h.ip, '暂无纳管主机') +
-        scopeGroup('数据源（数据库）', 'dbIds', d.dbs, s => s.name, s => s.dbType || s.type || '', '暂无数据源') +
-        scopeGroup('终端会话（已打开）', 'sessionIds', d.terms, s => s.hostName, s => `${Math.round((s.idleMs || 0) / 1000)}s 前活跃`, '暂无终端会话，可在「任务执行」工作台打开');
+        scopeGroup('主机（SSH）', 'hostIds', hosts, h => h.name, h => h.ip, tokens.length ? '无匹配主机' : '暂无纳管主机') +
+        scopeGroup('数据源（数据库）', 'dbIds', dbs, s => s.name, s => s.dbType || s.type || '', tokens.length ? '无匹配数据源' : '暂无数据源') +
+        scopeGroup('终端会话（已打开）', 'sessionIds', terms, s => s.hostName, s => `${Math.round((s.idleMs || 0) / 1000)}s 前活跃`, tokens.length ? '无匹配会话' : '暂无终端会话，可在「任务执行」工作台打开');
     paintScope();
 }
 
@@ -1121,7 +1140,7 @@ function bindEvents() {
     if (typeof api.onAiStream === 'function' && !unsubStream) {
         unsubStream = api.onAiStream(payload => {
             if (!payload) return;
-            if (payload.retry) { toast('网络瞬时波动，正在自动重试…', 'warn'); return; }
+            if (payload.retry) { toast('网络瞬时波动，正在自动重试…', 'warn'); streamingRaw = ''; return; }
             if (payload.compressed) { showCompressNote(payload.compressed); return; }
             if (payload.reasoning) { updateReasoning(payload.reasoning); return; }
             if (payload.delta) updateStreaming(payload.delta);

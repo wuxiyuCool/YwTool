@@ -1065,7 +1065,7 @@ export async function mount(root) {
         el.run.disabled = true;
         el.run.textContent = '执行中...';
         show(el.progress, true);
-        el.progressFill.style.width = '2%';
+        el.progressFill.style.transform = 'scaleX(0.02)';
         el.progressText.textContent = '正在启动任务...';
         el.result.innerHTML = '';
 
@@ -1317,12 +1317,12 @@ export async function mount(root) {
             const { read = 0, written = 0, message } = payload;
             el.progressText.textContent = `${message || ''} · 已读取 ${read} 行 · 已写入 ${written} 行`;
             if (payload.phase === 'done') {
-                el.progressFill.style.width = '100%';
+                el.progressFill.style.transform = 'scaleX(1)';
             } else {
                 // 不限行数时用源总行数估算进度；总数未知则停在 98% 直到 done
                 const limit = Number(S.options.limit) || Number(S.preview && S.preview.total) || 0;
                 const percent = limit ? Math.min(98, Math.max(2, Math.round((read / limit) * 100))) : 98;
-                el.progressFill.style.width = percent + '%';
+                el.progressFill.style.transform = `scaleX(${percent / 100})`;
             }
         });
         if (typeof unsubProgress === 'function') scope.defer(unsubProgress);

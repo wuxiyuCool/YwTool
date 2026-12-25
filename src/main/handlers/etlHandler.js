@@ -22,7 +22,7 @@
 const { ipcMain } = require('electron');
 const auth = require('../auth');
 const etl = require('../etl');
-const jobManager = require('./jobManager');
+const jobManager = require('../etl/jobManager');
 
 const V2_ENABLED = process.env.SGOPS_ETL_V2 !== '0';
 
