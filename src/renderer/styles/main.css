@@ -513,6 +513,15 @@ body {
     box-shadow: 0 0 0 3px rgba(63, 90, 240, 0.12);
 }
 
+/* 键盘可达性：裸 outline:none 会把键盘用户的定位一并去掉。
+   :focus-visible 只对键盘焦点生效，鼠标点击不受影响；
+   按钮等非表单控件此前完全没有焦点样式，此处统一补上。 */
+*:focus { outline: none; }
+*:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
 .input::placeholder, .textarea::placeholder { color: var(--text-3); }
 
 .textarea {
@@ -2896,3 +2905,14 @@ body.ai-resizing .ai-panel { transition: none; }
 .ab-dialog-list { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow: auto; }
 .ab-dialog pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; background: #f6f8fb; border: 1px solid var(--border); max-height: 200px; overflow: auto; }
 .ab-dialog.assistant pre { background: #f4faf5; }
+
+/* ---------------- 减弱动效（前庭安全兜底） ----------------
+   系统开启「减弱动态效果」时，全部动画/过渡瞬时完成但不移除，
+   toast 滑入、折叠箭头旋转、进度条缩放均不再产生位移观感。 */
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+    }
+}
