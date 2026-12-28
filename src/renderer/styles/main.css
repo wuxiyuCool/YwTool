@@ -1752,49 +1752,50 @@ table.table {
 
 .modal-footer .spacer { flex: 1; }
 
-/* ---------------- AI 浮窗弹窗 ----------------
-   改为 position:fixed 浮层，不再挤压主内容；
-   宽度由 JS 写入 CSS 变量 --ai-panel-w（拖拽 + 记忆），
-   默认 460px，最小 300px，最大 720px。
-   关闭时 visibility:hidden + translate 让它滑出屏幕，不占布局空间。 */
+/* ---------------- AI 自由悬浮框 ----------------
+   position:fixed 自由定位：top/left/width/height 全部由 JS 写入内联样式
+   （标题栏拖移、左柄调宽、底柄调高 + localStorage 记忆），
+   无背景遮罩，打开时主界面仍可正常点击。
+   关闭态 scale+opacity 淡出，不遮挡主界面。 */
 
 .ai-panel {
     position: fixed;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: var(--ai-panel-w, 460px);
-    max-width: calc(100vw - 232px - 16px); /* 给侧边栏留空，不完全覆盖 */
+    /* 兜底几何：JS 初始化时覆盖为用户上次保存的位置与尺寸 */
+    top: 72px;
+    left: calc(100vw - 460px - 24px);
+    width: 460px;
+    height: 76vh;
+    max-width: calc(100vw - 16px);
+    max-height: calc(100vh - 16px);
     z-index: 200;
     background: var(--card);
-    border-left: 1px solid var(--border);
-    box-shadow: -4px 0 24px rgba(16, 24, 40, 0.10);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(16, 24, 40, 0.18);
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    /* 关闭态：右滑出屏幕 + 透明 */
-    transform: translateX(100%);
+    /* 关闭态：缩小淡出，不占布局也不遮挡主界面 */
+    transform: scale(0.92);
     opacity: 0;
-    transition: transform 0.22s ease, opacity 0.18s ease;
-    /* position:relative 已移除，拖拽柄改为绝对定位在面板左侧边 */
+    pointer-events: none;
+    transition: transform 0.18s ease, opacity 0.15s ease;
 }
 
 .ai-panel.open {
-    transform: translateX(0);
+    transform: scale(1);
     opacity: 1;
+    pointer-events: auto;
 }
-
-/* 收起时不占焦点/事件，同时保持过渡动画可见 */
-.ai-panel:not(.open) { visibility: hidden; }
-.ai-panel.open { visibility: visible; }
 
 /* 子元素宽度收敛，避免内容撑破面板 */
 .ai-panel > * { min-width: 0; max-width: 100%; }
 
-/* 拖拽期间关掉过渡 */
-body.ai-resizing { cursor: col-resize; user-select: none; }
+/* 拖拽期间关掉过渡，禁止文本选中（不改 cursor，让各柄自己定） */
+body.ai-resizing { user-select: none; }
 body.ai-resizing .ai-panel { transition: none; }
 
+/* 左侧宽度调节柄 */
 .ai-resizer {
     position: absolute;
     left: 0;
@@ -1809,6 +1810,22 @@ body.ai-resizing .ai-panel { transition: none; }
 }
 
 .ai-resizer:hover, body.ai-resizing .ai-resizer { background: rgba(63, 90, 240, 0.35); }
+
+/* 底部高度调节柄 */
+.ai-resize-s {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 5px;
+    margin-bottom: -2px;
+    cursor: row-resize;
+    z-index: 5;
+    background: transparent;
+    transition: background 0.15s;
+}
+
+.ai-resize-s:hover, body.ai-resizing .ai-resize-s { background: rgba(63, 90, 240, 0.35); }
 
 /* 模型切换 / Agent 开关工具条 */
 .ai-panel-bar {
@@ -1866,6 +1883,8 @@ body.ai-resizing .ai-panel { transition: none; }
     padding: 12px 14px;
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
+    cursor: move;
+    touch-action: none;
 }
 
 .ai-panel-title {

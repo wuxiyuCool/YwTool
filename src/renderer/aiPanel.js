@@ -44,7 +44,8 @@ let approvalMaskEl = null;  // 高危执行审批弹窗
 let approvalToolEl = null;
 let approvalArgsEl = null;
 let resizerEl = null;
-let backdropEl = null;      // 浮窗背景遮罩（点击关闭面板）
+let dragHandleEl = null;    // 标题栏拖动柄（整个面板拖移）
+let resizeSEl = null;       // 底部高度调节柄
 
 let visible = false;      // ai 模块对当前账号是否可见
 let loaded = false;       // 当前会话是否已加载
@@ -702,18 +703,15 @@ function toggle(force) {
     const open = force !== undefined ? !!force : !panel.classList.contains('open');
     panel.classList.toggle('open', open);
     panel.inert = !open;
-    // 浮窗模式：backdrop 控制背景遮罩（点击关闭）
-    if (backdropEl) backdropEl.classList.toggle('visible', open);
     paintActivity();
     if (!open) {
         hideScopePop();
         if (visible) entryEl?.focus();
         hideSessionsPop();
         hideConfirm();
-        // 浮窗模式不需要归零 width，CSS 通过 transform 控制显隐
     }
     if (open) {
-        applyWidth(savedWidth());
+        applyPanelGeometry(savedGeometry());
         hideSessionsPop();
         inputEl.focus();
         if (!loaded) { loaded = true; loadHistory(); }
@@ -1168,65 +1166,150 @@ function bindEvents() {
     bindResizer();
 }
 
-/* ---------------- 面板宽度（拖拽 + 记忆） ----------------
-   旧实现把面板宽度写死为 480px 且子元素锁死 min-width:479px，
-   窄窗口下面板会被挤出可视区（显示不全）。改为可拖拽 + 本地记忆宽度，
-   真正由用户决定主内容与工作台的占比。
+/* ---------------- 面板几何（位置 + 尺寸）持久化 ----------------
+   自由悬浮框：top/left/width/height 全部由 JS 写入内联样式，
+   CSS 只提供开关动画（scale+opacity）。
+   拖标题栏移动，左柄调宽，底柄调高，位置/尺寸均持久到 localStorage。
 */
 
 const WIDTH_KEY = 'sgops.aiPanelWidth';
+const PANEL_POS_KEY = 'sgops.aiPanelGeometry';
 const MIN_WIDTH = 300;
 const MAX_WIDTH = 720;
 const DEFAULT_WIDTH = 440;
+const MIN_HEIGHT = 300;
+const DEFAULT_HEIGHT = Math.round(window.innerHeight * 0.76);
 
-function savedWidth() {
-    const raw = Number(localStorage.getItem(WIDTH_KEY));
-    if (!Number.isFinite(raw) || raw < MIN_WIDTH || raw > MAX_WIDTH) return DEFAULT_WIDTH;
-    return raw;
+function savedGeometry() {
+    try {
+        const raw = JSON.parse(localStorage.getItem(PANEL_POS_KEY) || 'null');
+        if (raw && Number.isFinite(raw.top) && Number.isFinite(raw.left)
+            && Number.isFinite(raw.width) && Number.isFinite(raw.height)) {
+            return raw;
+        }
+    } catch (e) { /* ignore */ }
+    // 回退：右侧居中默认位置
+    const w = Math.min(Math.max(Number(localStorage.getItem(WIDTH_KEY)) || DEFAULT_WIDTH, MIN_WIDTH), MAX_WIDTH);
+    const h = Math.max(DEFAULT_HEIGHT, MIN_HEIGHT);
+    return {
+        left: Math.max(0, window.innerWidth - w - 24),
+        top: 72,
+        width: w,
+        height: h
+    };
 }
 
+function applyPanelGeometry(g) {
+    if (!panel) return;
+    panel.style.left = `${g.left}px`;
+    panel.style.top = `${g.top}px`;
+    panel.style.width = `${g.width}px`;
+    panel.style.height = `${g.height}px`;
+    resizerEl?.setAttribute('aria-valuenow', String(Math.round(g.width)));
+}
+
+/** @deprecated – kept for callers that may still reference applyWidth directly */
 function applyWidth(px) {
     if (!panel) return;
-    panel.style.width = `${px}px`;
-    resizerEl?.setAttribute('aria-valuenow', String(Math.round(px)));
+    const g = savedGeometry();
+    applyPanelGeometry({ ...g, width: Math.min(Math.max(px, MIN_WIDTH), MAX_WIDTH) });
 }
 
-function bindResizer() {
-    if (!resizerEl || !panel) return;
-    // 浮窗模式：宽度上限是视口宽减侧边栏（232px）和安全边距（16px）
-    const limit = () => Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, window.innerWidth - 232 - 16));
-    resizerEl.addEventListener('keydown', e => {
-        const current = parseInt(panel.style.width, 10) || DEFAULT_WIDTH;
-        const next = { ArrowLeft:current + 20, ArrowRight:current - 20, Home:MIN_WIDTH, End:limit() }[e.key];
-        if (!Number.isFinite(next)) return;
-        e.preventDefault();
-        const width = Math.min(limit(), Math.max(MIN_WIDTH, next));
-        applyWidth(width);
-        localStorage.setItem(WIDTH_KEY, String(width));
-    });
+function savedWidth() {
+    return savedGeometry().width;
+}
+
+function bindDrag() {
+    dragHandleEl = panel.querySelector('.ai-panel-head');
+    if (!dragHandleEl || !panel) return;
     let dragging = false;
+    let startX = 0, startY = 0, startLeft = 0, startTop = 0;
+
     const onMove = e => {
         if (!dragging) return;
-        // 浮窗模式：从视口右边缘计算宽度，不依赖 parentElement
-        const ceiling = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, window.innerWidth - 232 - 16));
-        const raw = Math.min(Math.max(window.innerWidth - e.clientX, MIN_WIDTH), ceiling);
-        const width = Math.min(raw, MAX_WIDTH);
-        applyWidth(width);
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        const W = panel.offsetWidth;
+        const H = panel.offsetHeight;
+        const left = Math.min(Math.max(startLeft + dx, 0), window.innerWidth - W);
+        const top = Math.min(Math.max(startTop + dy, 0), window.innerHeight - H);
+        panel.style.left = `${left}px`;
+        panel.style.top = `${top}px`;
     };
+
     const onUp = () => {
         if (!dragging) return;
         dragging = false;
         document.body.classList.remove('ai-resizing');
-        const width = Math.min(Math.max(parseInt(panel.style.width, 10) || DEFAULT_WIDTH, MIN_WIDTH), MAX_WIDTH);
-        localStorage.setItem(WIDTH_KEY, String(width));
+        const left = parseInt(panel.style.left, 10) || 0;
+        const top = parseInt(panel.style.top, 10) || 0;
+        const width = parseInt(panel.style.width, 10) || DEFAULT_WIDTH;
+        const height = parseInt(panel.style.height, 10) || DEFAULT_HEIGHT;
+        localStorage.setItem(PANEL_POS_KEY, JSON.stringify({ left, top, width, height }));
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onUp);
         window.removeEventListener('lostpointercapture', onUp);
     };
 
-    // 指针捕获：在窗口外松开也能收到 pointerup，否则 body.ai-resizing
-    // （user-select:none）会残留，全局文本无法选中
+    dragHandleEl.addEventListener('pointerdown', e => {
+        // 不要在操作按钮上触发拖动
+        if (e.target.closest('button, a, input, select, textarea')) return;
+        if (e.button !== 0) return;
+        e.preventDefault();
+        dragging = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        startLeft = parseInt(panel.style.left, 10) || 0;
+        startTop = parseInt(panel.style.top, 10) || 0;
+        document.body.classList.add('ai-resizing');
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+        window.addEventListener('lostpointercapture', onUp);
+        try { dragHandleEl.setPointerCapture(e.pointerId); } catch (err) { /* 退化 */ }
+    });
+}
+
+function bindResizer() {
+    if (!resizerEl || !panel) return;
+    const limit = () => Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, window.innerWidth - 16));
+    resizerEl.addEventListener('keydown', e => {
+        const current = parseInt(panel.style.width, 10) || DEFAULT_WIDTH;
+        const next = { ArrowLeft: current + 20, ArrowRight: current - 20, Home: MIN_WIDTH, End: limit() }[e.key];
+        if (!Number.isFinite(next)) return;
+        e.preventDefault();
+        const width = Math.min(limit(), Math.max(MIN_WIDTH, next));
+        panel.style.width = `${width}px`;
+        resizerEl.setAttribute('aria-valuenow', String(width));
+        const g = savedGeometry();
+        localStorage.setItem(PANEL_POS_KEY, JSON.stringify({ ...g, width }));
+    });
+
+    let dragging = false;
+    const onMove = e => {
+        if (!dragging) return;
+        // 保持面板左边 left 不变，向左拖宽
+        const left = parseInt(panel.style.left, 10) || 0;
+        const raw = e.clientX - left;
+        const width = Math.min(Math.max(raw, MIN_WIDTH), limit());
+        panel.style.width = `${width}px`;
+    };
+    const onUp = () => {
+        if (!dragging) return;
+        dragging = false;
+        document.body.classList.remove('ai-resizing');
+        const left = parseInt(panel.style.left, 10) || 0;
+        const top = parseInt(panel.style.top, 10) || 0;
+        const width = parseInt(panel.style.width, 10) || DEFAULT_WIDTH;
+        const height = parseInt(panel.style.height, 10) || DEFAULT_HEIGHT;
+        resizerEl.setAttribute('aria-valuenow', String(width));
+        localStorage.setItem(PANEL_POS_KEY, JSON.stringify({ left, top, width, height }));
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        window.removeEventListener('lostpointercapture', onUp);
+    };
     resizerEl.addEventListener('pointerdown', e => {
         if (e.button !== 0) return;
         e.preventDefault();
@@ -1236,14 +1319,53 @@ function bindResizer() {
         window.addEventListener('pointerup', onUp);
         window.addEventListener('pointercancel', onUp);
         window.addEventListener('lostpointercapture', onUp);
-        try { resizerEl.setPointerCapture(e.pointerId); } catch (err) { /* 指针已失效时退化为窗口内跟踪 */ }
+        try { resizerEl.setPointerCapture(e.pointerId); } catch (err) { /* 退化 */ }
     });
-
-    // 双击恢复默认宽度
     resizerEl.addEventListener('dblclick', () => {
-        localStorage.removeItem(WIDTH_KEY);
-        applyWidth(DEFAULT_WIDTH);
+        const g = savedGeometry();
+        const width = DEFAULT_WIDTH;
+        panel.style.width = `${width}px`;
+        resizerEl.setAttribute('aria-valuenow', String(width));
+        localStorage.setItem(PANEL_POS_KEY, JSON.stringify({ ...g, width }));
         toast('已恢复 AI 工作台默认宽度', 'info');
+    });
+}
+
+function bindResizeS() {
+    resizeSEl = document.getElementById('ai-resize-s');
+    if (!resizeSEl || !panel) return;
+    let dragging = false;
+    const onMove = e => {
+        if (!dragging) return;
+        const top = parseInt(panel.style.top, 10) || 0;
+        const raw = e.clientY - top;
+        const height = Math.max(raw, MIN_HEIGHT);
+        panel.style.height = `${height}px`;
+    };
+    const onUp = () => {
+        if (!dragging) return;
+        dragging = false;
+        document.body.classList.remove('ai-resizing');
+        const left = parseInt(panel.style.left, 10) || 0;
+        const top = parseInt(panel.style.top, 10) || 0;
+        const width = parseInt(panel.style.width, 10) || DEFAULT_WIDTH;
+        const height = parseInt(panel.style.height, 10) || DEFAULT_HEIGHT;
+        localStorage.setItem(PANEL_POS_KEY, JSON.stringify({ left, top, width, height }));
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        window.removeEventListener('lostpointercapture', onUp);
+    };
+    resizeSEl.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        dragging = true;
+        document.body.classList.add('ai-resizing');
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+        window.addEventListener('lostpointercapture', onUp);
+        try { resizeSEl.setPointerCapture(e.pointerId); } catch (err) { /* 退化 */ }
     });
 }
 
@@ -1284,11 +1406,6 @@ export function init() {
     approvalToolEl = document.getElementById('ai-approval-tool');
     approvalArgsEl = document.getElementById('ai-approval-args');
     resizerEl = panel.querySelector('#ai-resizer');
-    // 浮窗背景遮罩：创建并挂到 body（点击空白处关闭浮窗）
-    backdropEl = document.createElement('div');
-    backdropEl.className = 'ai-panel-backdrop';
-    backdropEl.addEventListener('click', () => toggle(false));
-    document.body.appendChild(backdropEl);
 
     bindEvents();
     // 配置页增删/启用档案后即时同步面板下拉（面板常驻，不会重新 init）
@@ -1301,11 +1418,13 @@ export function init() {
     loadRoles();
     loadAgent();
 
-    // 浮窗模式：默认收起，用户点击入口卡或 Shift+A 才打开
+    // 悬浮框模式：默认收起，用户点击入口卡或 Shift+A 才打开
     loaded = false;
-    applyWidth(savedWidth());
+    applyPanelGeometry(savedGeometry());
     panel.inert = true;
     paintActivity();
+    bindDrag();
+    bindResizeS();
 }
 
 /** 权限变化时调用：按 ai 模块可见性显隐入口与面板 */
