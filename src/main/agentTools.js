@@ -602,11 +602,11 @@ const TOOLS = {
         }
     },
 
-    /** 批量执行：与「任务执行」页同链路（execBatch 并发 + 审计），供 AI Agent 操作工作台批量能力 */
+    /** 依次执行：在多台主机（SSH）上逐台串行执行同一条命令，降低并发故障风险 */
     run_batch_command: {
         name: 'run_batch_command',
-        label: '批量执行命令',
-        desc: '在多台主机（SSH）上并发执行同一条命令并返回逐台结果；受敏感词黑白名单约束，建议先用 list_hosts 获取 hostId 列表；单条命令失败不影响其它主机',
+        label: '依次执行命令',
+        desc: '在多台主机（SSH）上依次（串行）执行同一条命令并返回逐台结果；受敏感词黑白名单约束，建议先用 list_hosts 获取 hostId 列表；单台失败后继续执行其余主机',
         risk: '高危',
         gate: 'allowRemoteExec',
         scopeKind: 'host', scopeArg: 'hostIds', needsApproval: true,
@@ -628,28 +628,31 @@ const TOOLS = {
             if (!command) return { ok: false, error: '命令为空' };
             if (/[\r\n]/.test(command)) return { ok: false, error: '仅支持单行命令；多步操作请生成脚本走「任务执行」' };
 
-            const check = security.validate(command, { user: ctx.user, source: `AI Agent 批量 → ${targets.length} 台` });
+            const check = security.validate(command, { user: ctx.user, source: `AI Agent 依次 → ${targets.length} 台` });
             if (!check.ok) {
-                audit.write({ type: '拦截', user: ctx.user || '-', detail: `AI Agent 批量命令被拦截（${targets.length} 台）：${command}`, result: 'blocked' });
+                audit.write({ type: '拦截', user: ctx.user || '-', detail: `AI Agent 依次命令被拦截（${targets.length} 台）：${command}`, result: 'blocked' });
                 return { ok: false, blocked: true, error: check.reason };
             }
             const timeout = Number(args.timeoutSec) || store.get('config').cmdTimeout || 30;
-            const results = await ssh.execBatch(targets, command, { timeout });
-            const summary = results.map(r => {
+            // 串行逐台执行，降低并发故障面
+            const summary = [];
+            for (const host of targets) {
+                // eslint-disable-next-line no-await-in-loop
+                const r = await ssh.execOnHost(host, command, timeout);
                 const ran = r.exitCode !== null && r.exitCode !== undefined;
-                return {
-                    host: r.hostName, ip: r.ip,
-                    ok: ran || r.status === 'success',
+                summary.push({
+                    host: r.hostName || host.name, ip: r.ip || host.ip,
+                    ok: ran ? r.exitCode === 0 : r.status === 'success',
                     exitCode: ran ? r.exitCode : null,
                     durationMs: r.durationMs, output: clamp(String(r.output || '')),
                     stderr: ran && r.error ? clamp(String(r.error)) : undefined,
                     error: ran ? undefined : (r.error || '执行失败')
-                };
-            });
+                });
+            }
             const okCount = summary.filter(r => r.ok).length;
             audit.write({
                 type: '命令', user: ctx.user || '-', source: 'AI Agent',
-                detail: `AI Agent 批量执行：${command.slice(0, 200)}（${targets.length} 台，完成 ${okCount}）` +
+                detail: `AI Agent 依次执行：${command.slice(0, 200)}（${targets.length} 台，完成 ${okCount}）` +
                     (okCount < targets.length ? ` → ${summary.filter(r => !r.ok).map(r => `${r.host}:${r.error}`).join('；').slice(0, 160)}` : ''),
                 result: okCount === targets.length ? 'success' : 'failed'
             });
