@@ -152,7 +152,7 @@ export function mount(root) {
         d.body.innerHTML = `<div class="form-item"><label>目标主机 · 已选 <span id="run-count">0</span> 台</label>
             <div class="check-grid" id="run-grid">正在读取主机…</div></div>
             <div class="script-fields"><div class="form-item"><label for="run-concurrency">并发数</label>
-                <input class="input mono" id="run-concurrency" type="number" value="10" min="1" max="50"></div>
+                <input class="input mono" id="run-concurrency" type="number" value="1" min="1" max="50"></div>
             <div class="form-item"><label for="run-timeout">超时（秒）</label>
                 <input class="input mono" id="run-timeout" type="number" value="60" min="5" max="600"></div></div>
             <div id="run-result" role="status"></div>`;

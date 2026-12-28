@@ -409,8 +409,12 @@ const TOOLS = {
             // 直接调 tool.run）时仍不得下发；判定与审批层共用 approval.normalizeSql，避免两套口径漂移
             const hard = approval.sqlHardRisk(sql);
             if (hard) return { ok: false, error: `执行层复核拦截：${hard}，本次未下发` };
-            if (!/^(select|show|desc|describe|explain)\b/i.test(sql)) {
-                return { ok: false, error: '仅允许执行 SELECT / SHOW / DESC / EXPLAIN 等只读语句' };
+            if (!/^(select|show|desc|describe|explain|with)\b/i.test(sql)) {
+                return { ok: false, error: '仅允许执行 SELECT / SHOW / DESC / EXPLAIN / WITH(CTE) 等只读语句' };
+            }
+            // WITH 开头的 CTE：isReadOnlySql 含 SQL_DENY_RE 防护，主体如含写操作一律拦截
+            if (/^with\b/i.test(sql) && !approval.isReadOnlySql(sql)) {
+                return { ok: false, error: '执行层复核拦截：CTE 包含写操作语句，本次未下发' };
             }
             if (/;\s*\S/.test(sql)) return { ok: false, error: '不支持一次执行多条语句' };
             // V2：非只读 SQL 必须携带审批授权（runTool 在决策通过后注入），否则视为审批层被绕过

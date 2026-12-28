@@ -1113,4 +1113,4 @@ body.kt-scroll-locked { overflow: hidden; }
 .sql-notice-inline { margin: var(--sp-1) 0 var(--sp-2); }
 .sql-result-table { max-height: 420px; overflow: auto; }
 .sql-col-idx { width: 46px; }
-.sql-cell-ellipsis { max-width: 280px; word-break: break-all; }
+.sql-cell-ellipsis { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
