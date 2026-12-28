@@ -44,6 +44,7 @@ let approvalMaskEl = null;  // 高危执行审批弹窗
 let approvalToolEl = null;
 let approvalArgsEl = null;
 let resizerEl = null;
+let backdropEl = null;      // 浮窗背景遮罩（点击关闭面板）
 
 let visible = false;      // ai 模块对当前账号是否可见
 let loaded = false;       // 当前会话是否已加载
@@ -701,14 +702,15 @@ function toggle(force) {
     const open = force !== undefined ? !!force : !panel.classList.contains('open');
     panel.classList.toggle('open', open);
     panel.inert = !open;
+    // 浮窗模式：backdrop 控制背景遮罩（点击关闭）
+    if (backdropEl) backdropEl.classList.toggle('visible', open);
     paintActivity();
     if (!open) {
         hideScopePop();
         if (visible) entryEl?.focus();
         hideSessionsPop();
         hideConfirm();
-        // 收起时必须把内联宽度归零，否则会覆盖 CSS 的 width: 0
-        panel.style.width = '0px';
+        // 浮窗模式不需要归零 width，CSS 通过 transform 控制显隐
     }
     if (open) {
         applyWidth(savedWidth());
@@ -1191,7 +1193,8 @@ function applyWidth(px) {
 
 function bindResizer() {
     if (!resizerEl || !panel) return;
-    const limit = () => Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, (panel.parentElement?.clientWidth || MAX_WIDTH + 360) - 360));
+    // 浮窗模式：宽度上限是视口宽减侧边栏（232px）和安全边距（16px）
+    const limit = () => Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, window.innerWidth - 232 - 16));
     resizerEl.addEventListener('keydown', e => {
         const current = parseInt(panel.style.width, 10) || DEFAULT_WIDTH;
         const next = { ArrowLeft:current + 20, ArrowRight:current - 20, Home:MIN_WIDTH, End:limit() }[e.key];
@@ -1204,10 +1207,9 @@ function bindResizer() {
     let dragging = false;
     const onMove = e => {
         if (!dragging) return;
-        const parentRect = panel.parentElement.getBoundingClientRect();
-        // 向左拖 = 变宽；同时给主内容区留 360px 底线，避免把页面挤没
-        const ceiling = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, parentRect.width - 360));
-        const raw = Math.min(Math.max(parentRect.right - e.clientX, MIN_WIDTH), ceiling);
+        // 浮窗模式：从视口右边缘计算宽度，不依赖 parentElement
+        const ceiling = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, window.innerWidth - 232 - 16));
+        const raw = Math.min(Math.max(window.innerWidth - e.clientX, MIN_WIDTH), ceiling);
         const width = Math.min(raw, MAX_WIDTH);
         applyWidth(width);
     };
@@ -1282,6 +1284,11 @@ export function init() {
     approvalToolEl = document.getElementById('ai-approval-tool');
     approvalArgsEl = document.getElementById('ai-approval-args');
     resizerEl = panel.querySelector('#ai-resizer');
+    // 浮窗背景遮罩：创建并挂到 body（点击空白处关闭浮窗）
+    backdropEl = document.createElement('div');
+    backdropEl.className = 'ai-panel-backdrop';
+    backdropEl.addEventListener('click', () => toggle(false));
+    document.body.appendChild(backdropEl);
 
     bindEvents();
     // 配置页增删/启用档案后即时同步面板下拉（面板常驻，不会重新 init）
@@ -1294,14 +1301,11 @@ export function init() {
     loadRoles();
     loadAgent();
 
-    // 常驻工作台：默认展开（可手动收起，Shift+A 随时唤回）
-    loaded = true;
-    panel.classList.add('open');
+    // 浮窗模式：默认收起，用户点击入口卡或 Shift+A 才打开
+    loaded = false;
     applyWidth(savedWidth());
-    panel.inert = false;
+    panel.inert = true;
     paintActivity();
-    loadHistory();
-    loadSessions();
 }
 
 /** 权限变化时调用：按 ai 模块可见性显隐入口与面板 */

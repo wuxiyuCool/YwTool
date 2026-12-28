@@ -325,7 +325,7 @@ body {
     background: currentColor;
 }
 
-/* 主内容 + AI 工作台并排：面板展开时推挤主内容而非遮挡 */
+/* 主内容区：浮窗模式下 AI 面板不再占布局空间，主内容独占全部宽度 */
 .main-body {
     flex: 1;
     display: flex;
@@ -1752,32 +1752,46 @@ table.table {
 
 .modal-footer .spacer { flex: 1; }
 
-/* ---------------- AI 常驻工作台（右侧 480px） ----------------
-   与主内容并排：展开时推挤主内容而非遮挡；width 过渡即滑入动效。
-   面板直接子元素锁定最小宽度，避免宽度动画过程中的挤压闪烁。 */
+/* ---------------- AI 浮窗弹窗 ----------------
+   改为 position:fixed 浮层，不再挤压主内容；
+   宽度由 JS 写入 CSS 变量 --ai-panel-w（拖拽 + 记忆），
+   默认 460px，最小 300px，最大 720px。
+   关闭时 visibility:hidden + translate 让它滑出屏幕，不占布局空间。 */
 
 .ai-panel {
-    position: relative;
-    width: 0;
-    flex: 0 0 auto;
-    min-width: 0;
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: var(--ai-panel-w, 460px);
+    max-width: calc(100vw - 232px - 16px); /* 给侧边栏留空，不完全覆盖 */
+    z-index: 200;
     background: var(--card);
     border-left: 1px solid var(--border);
+    box-shadow: -4px 0 24px rgba(16, 24, 40, 0.10);
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    /* 关闭态：右滑出屏幕 + 透明 */
+    transform: translateX(100%);
     opacity: 0;
-    transition: width 0.22s ease, opacity 0.18s ease;
+    transition: transform 0.22s ease, opacity 0.18s ease;
+    /* position:relative 已移除，拖拽柄改为绝对定位在面板左侧边 */
 }
 
-/* 宽度由 JS（可拖拽 + 本地记忆）写入内联样式，不再写死 480px */
-.ai-panel.open { opacity: 1; }
+.ai-panel.open {
+    transform: translateX(0);
+    opacity: 1;
+}
 
-/* 子元素随面板宽度收敛：旧版 min-width:479px 会让内容撑破面板，
-   窄窗口下面板右侧被 .app 的 overflow:hidden 直接裁掉（显示不全） */
+/* 收起时不占焦点/事件，同时保持过渡动画可见 */
+.ai-panel:not(.open) { visibility: hidden; }
+.ai-panel.open { visibility: visible; }
+
+/* 子元素宽度收敛，避免内容撑破面板 */
 .ai-panel > * { min-width: 0; max-width: 100%; }
 
-/* 拖拽期间关掉宽度过渡，避免跟手延迟 */
+/* 拖拽期间关掉过渡 */
 body.ai-resizing { cursor: col-resize; user-select: none; }
 body.ai-resizing .ai-panel { transition: none; }
 

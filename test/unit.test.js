@@ -286,3 +286,62 @@ describe('D. deriveMessages', () => {
         assert.equal(dialog[0].content, 'do something');
     });
 });
+
+/* ─────────────────────────────────────────────────────────────
+   E. isReadOnlySql  (WITH CTE support + deny-list)
+   approval.js loads cleanly without Electron (only requires crypto + store,
+   and store is only used inside functions we don't call here).
+   ───────────────────────────────────────────────────────────── */
+describe('E. isReadOnlySql — WITH CTE', () => {
+    // Extract isReadOnlySql + helpers via source injection (store not needed)
+    const fs   = require('node:fs');
+    const path = require('node:path');
+    const src  = fs.readFileSync(
+        path.join(__dirname, '../src/main/agent/approval.js'), 'utf8'
+    );
+    // Pull out the pure functions: SQL_DENY_RE, normalizeSql, isReadOnlySql
+    const denyMatch = src.match(/const SQL_DENY_RE = .+;/);
+    const normStart = src.indexOf('\nfunction normalizeSql(');
+    const normEnd   = src.indexOf('\nfunction isReadOnlySql(');
+    const normSrc   = src.slice(normStart, normEnd);
+    const roStart   = src.indexOf('\nfunction isReadOnlySql(');
+    const roEnd     = src.indexOf('\n/**', roStart + 1);
+    assert.ok(denyMatch, 'SQL_DENY_RE found');
+    assert.ok(roEnd > roStart, 'isReadOnlySql found');
+    const fnSrc = src.slice(roStart, roEnd);
+    // eslint-disable-next-line no-new-func
+    const isReadOnlySql = new Function(
+        denyMatch[0] + '\n' + normSrc + '\n' + fnSrc + '\nreturn isReadOnlySql;'
+    )();
+
+    // ── should pass (readonly WITH CTEs) ──────────────────────
+    const shouldPass = [
+        'WITH x AS (SELECT 1 FROM dual) SELECT * FROM x',
+        'WITH\n  coal AS (\n    SELECT SUM(TOTAL_AMOUNT) AS v FROM t\n  )\nSELECT * FROM coal',
+        'with cte as (select id from users) select count(*) from cte',
+        // Oracle-style multi-CTE
+        'WITH a AS (SELECT 1 FROM dual), b AS (SELECT 2 FROM dual) SELECT * FROM a, b',
+    ];
+
+    // ── should block (write ops inside / after CTE) ───────────
+    const shouldBlock = [
+        'WITH x AS (SELECT 1) INSERT INTO t VALUES (1)',
+        'WITH x AS (SELECT 1) UPDATE t SET col=1',
+        'WITH x AS (SELECT 1) DELETE FROM t',
+        'WITH x AS (SELECT 1) MERGE INTO t USING x ON (t.id=x.id) WHEN MATCHED THEN UPDATE SET col=1',
+        // Writable CTE body
+        'WITH x AS (INSERT INTO t VALUES (1)) SELECT * FROM dual',
+    ];
+
+    for (const sql of shouldPass) {
+        it(`passes: ${sql.slice(0, 60)}`, () => {
+            assert.ok(isReadOnlySql(sql), `expected isReadOnlySql=true for: ${sql}`);
+        });
+    }
+
+    for (const sql of shouldBlock) {
+        it(`blocks: ${sql.slice(0, 60)}`, () => {
+            assert.ok(!isReadOnlySql(sql), `expected isReadOnlySql=false for: ${sql}`);
+        });
+    }
+});

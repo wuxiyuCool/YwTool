@@ -236,7 +236,7 @@ function isReadOnlySql(sql) {
     const norm = normalizeSql(raw);
     if (!norm) return false;
     if (/;\s*\S/.test(norm) || /;\s*\S/.test(raw)) return false;                                            // 多语句
-    if (!/^(select|show|desc|describe|explain)\b/i.test(norm)) return false;                                // 前缀必须只读
+    if (!/^(select|show|desc|describe|explain|with)\b/i.test(norm)) return false;                           // 前缀必须只读（with = CTE，主体写操作由 SQL_DENY_RE 兜底）
     if (/^explain\b/i.test(norm) && (/\banalyze\b/i.test(norm) || /\banalyze\b/i.test(raw))) return false;   // EXPLAIN ANALYZE（含括号语法）实际执行
     if (/\bfor\s+update\b/i.test(norm) || /\bfor\s+update\b/i.test(raw)) return false;                      // 行锁
     if (SQL_DENY_RE.test(norm) || SQL_DENY_RE.test(raw)) return false;                                      // 写操作 / 文件导出 / 读 DB 服务器文件 / 延时

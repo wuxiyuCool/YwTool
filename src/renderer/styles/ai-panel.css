@@ -8,8 +8,9 @@
 .sidebar .ai-entry:is(:hover,.active) { background: var(--rail-active-bg); border-color: var(--accent-400); }
 .ai-entry .ai-entry-icon { background: transparent; color: var(--accent-200); }
 .ai-entry kbd { margin-left: auto; padding: 2px 5px; border: 1px solid var(--rail-line); border-radius: var(--r-xs); color: var(--rail-ink); font: var(--fs-11) var(--font-mono); white-space: nowrap; }
-.ai-panel { container: assistant / inline-size; max-width: max(300px, 100% - 360px); }
-.ai-panel:not(.open) { visibility: hidden; }
+/* 浮窗模式：max-width 受 fixed 定位控制，这里只保留 container 声明 */
+.ai-panel { container: assistant / inline-size; }
+/* visibility 由 main.css 控制（open/非open），ai-panel.css 不再重复声明 */
 .ai-panel .ai-panel-head { gap: var(--sp-2); padding: 10px 12px; }
 .ai-panel-title strong, .ai-panel-actions { flex-shrink: 0; white-space: nowrap; }
 .ai-panel .ai-panel-actions { gap: 2px; }
@@ -47,6 +48,17 @@
 .ai-composer-actions { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
 .ai-composer-actions span { font-size: var(--fs-11); color: var(--ink-2); margin-right: auto; }
 .ai-panel [hidden] { display: none; }
+
+/* 半透明背景遮罩：点击空白处关闭浮窗（可选，aria-modal 语义） */
+.ai-panel-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 199;
+    background: transparent;
+}
+.ai-panel-backdrop.visible { display: block; }
+
 @container assistant (min-width: 520px) {
     .ai-panel-bar.ai-panel-bar { grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; }
     .ai-bar-model.ai-bar-model { grid-column: 1/3; grid-row: 2; }
