@@ -1287,13 +1287,14 @@ function bindResizer() {
     });
 
     let dragging = false;
+    let startRight = 0;  // 拖动开始时面板右边缘（保持不变）
     const onMove = e => {
         if (!dragging) return;
-        // 保持面板左边 left 不变，向左拖宽
-        const left = parseInt(panel.style.left, 10) || 0;
-        const raw = e.clientX - left;
-        const width = Math.min(Math.max(raw, MIN_WIDTH), limit());
-        panel.style.width = `${width}px`;
+        // 右边缘固定，左边延伸：宽度 = 右边缘 - 鼠标X
+        const newWidth = Math.min(Math.max(startRight - e.clientX, MIN_WIDTH), limit());
+        const newLeft = startRight - newWidth;
+        panel.style.width = `${newWidth}px`;
+        panel.style.left = `${Math.max(newLeft, 0)}px`;
     };
     const onUp = () => {
         if (!dragging) return;
@@ -1314,6 +1315,8 @@ function bindResizer() {
         if (e.button !== 0) return;
         e.preventDefault();
         dragging = true;
+        // 记录拖动开始时面板右边缘，整个拖动过程保持不变
+        startRight = parseInt(panel.style.left, 10) + parseInt(panel.style.width, 10) || 0;
         document.body.classList.add('ai-resizing');
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
