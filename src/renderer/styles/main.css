@@ -1545,6 +1545,9 @@ table.table {
     border-radius: var(--radius);
     padding: 12px 14px;
     background: #fff;
+    /* 确保在 flex 容器内宽度受约束，table-wrap 能触发横向滚动 */
+    min-width: 0;
+    overflow: hidden;
 }
 
 .sql-block-head {
